@@ -45,6 +45,159 @@ extern "system" {
     fn CloseHandle(hObject: HANDLE) -> BOOL;
 }
 
+/// Chế độ hiệu năng / tản nhiệt hệ thống Acer Predator (WMI Scenario Mode - Setting 0x000B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScenarioMode {
+    Quiet = 0,
+    Balanced = 1,
+    Performance = 2,
+    Turbo = 3,
+}
+
+impl ScenarioMode {
+    pub const ALL: [ScenarioMode; 4] = [
+        ScenarioMode::Quiet,
+        ScenarioMode::Balanced,
+        ScenarioMode::Performance,
+        ScenarioMode::Turbo,
+    ];
+
+    pub const ALL_MASK: u8 = 0b0000_1111;
+
+    #[inline]
+    pub const fn mask_bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    #[inline]
+    pub const fn to_wmi_code(self) -> u8 {
+        match self {
+            ScenarioMode::Quiet => 0x00,
+            ScenarioMode::Balanced => 0x01,
+            ScenarioMode::Performance => 0x04,
+            ScenarioMode::Turbo => 0x05,
+        }
+    }
+
+    #[inline]
+    pub const fn from_wmi_code(code: u8) -> Option<Self> {
+        match code {
+            0x00 => Some(ScenarioMode::Quiet),
+            0x01 => Some(ScenarioMode::Balanced),
+            0x04 => Some(ScenarioMode::Performance),
+            0x05 => Some(ScenarioMode::Turbo),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(val: u8) -> Self {
+        match val {
+            0 => ScenarioMode::Quiet,
+            1 => ScenarioMode::Balanced,
+            2 => ScenarioMode::Performance,
+            3 => ScenarioMode::Turbo,
+            _ => ScenarioMode::Balanced,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ScenarioMode::Quiet => "quiet",
+            ScenarioMode::Balanced => "balanced",
+            ScenarioMode::Performance => "performance",
+            ScenarioMode::Turbo => "turbo",
+        }
+    }
+
+    #[inline]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            ScenarioMode::Quiet => "Quiet",
+            ScenarioMode::Balanced => "Balanced",
+            ScenarioMode::Performance => "Performance",
+            ScenarioMode::Turbo => "Turbo",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "quiet" | "silent" | "0" => ScenarioMode::Quiet,
+            "balanced" | "balance" | "normal" | "1" => ScenarioMode::Balanced,
+            "performance" | "perf" | "2" => ScenarioMode::Performance,
+            "turbo" | "max" | "3" => ScenarioMode::Turbo,
+            _ => ScenarioMode::Balanced,
+        }
+    }
+}
+
+/// Kết quả chuyển đổi Scenario Mode qua WMI / phần cứng.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScenarioSwitchResult {
+    pub requested: ScenarioMode,
+    pub actual: ScenarioMode,
+    pub bios_rejected: bool,
+    pub fan_reapplied: bool,
+}
+
+/// Sub-command `GetGamingMiscSetting`: đọc bitmap các Scenario Mode được BIOS hỗ trợ.
+pub const WMI_MISC_SUPPORTED_PROFILES: u8 = 0x0A;
+/// Sub-command `GetGamingMiscSetting` / `SetGamingMiscSetting`: đọc / ghi Predator Scenario Mode.
+pub const WMI_MISC_PREDATOR_MODE: u8 = 0x0B;
+
+/// Đóng gói tham số `gmInput` 64-bit cho `SetGamingMiscSetting(setting, value)`.
+#[inline]
+pub fn pack_misc_setting_input(setting: u8, value: u8) -> u64 {
+    ((value as u64) << 8) | (setting as u64)
+}
+
+/// Giải mã kết quả `gmOutput` từ `GetGamingMiscSetting` / `SetGamingMiscSetting`.
+/// Byte thấp (`raw & 0xFF`) là mã trạng thái (`0` = OK); byte kế tiếp (`(raw >> 8) & 0xFF`) là giá trị trả về.
+#[inline]
+pub fn unpack_misc_setting_output(raw: u64) -> Result<u8, u8> {
+    let status = (raw & 0xFF) as u8;
+    if status != 0 {
+        Err(status)
+    } else {
+        Ok(((raw >> 8) & 0xFF) as u8)
+    }
+}
+
+/// Phân tích bitmap chế độ được BIOS hỗ trợ từ `GetGamingMiscSetting(0x000A)`.
+/// Ánh xạ các bit WMI (0 = Quiet, 1 = Balanced, 4 = Performance, 5 = Turbo) sang `ScenarioMode::mask_bit()`.
+/// Fallback về `ScenarioMode::ALL_MASK` nếu status != 0 hoặc mask kết quả bằng 0.
+pub fn parse_supported_profiles_bitmap(raw: u64) -> u8 {
+    if (raw & 0xFF) != 0 {
+        return ScenarioMode::ALL_MASK;
+    }
+    let payload = raw >> 8;
+    let mut mask = 0u8;
+    if (payload & (1 << 0)) != 0 {
+        mask |= ScenarioMode::Quiet.mask_bit();
+    }
+    if (payload & (1 << 1)) != 0 {
+        mask |= ScenarioMode::Balanced.mask_bit();
+    }
+    if (payload & (1 << 4)) != 0 {
+        mask |= ScenarioMode::Performance.mask_bit();
+    }
+    if (payload & (1 << 5)) != 0 {
+        mask |= ScenarioMode::Turbo.mask_bit();
+    }
+    if mask == 0 {
+        ScenarioMode::ALL_MASK
+    } else {
+        mask
+    }
+}
+
 /// Trait chuẩn cho các backend điều khiển quạt phần cứng.
 pub trait FanController: Send {
     /// Chuyển quạt sang chế độ Manual / Custom curve.
@@ -67,6 +220,26 @@ pub trait FanController: Send {
     /// Đọc nhiệt độ bo mạch / hệ thống (°C) nếu backend hoặc OEM hardware service hỗ trợ.
     fn read_system_temp(&mut self) -> Option<u32> {
         None
+    }
+
+    /// Truy vấn bitmap các Scenario Mode được phần cứng / BIOS hỗ trợ.
+    fn get_supported_scenario_modes(&mut self) -> Result<u8, String> {
+        Ok(ScenarioMode::ALL_MASK)
+    }
+
+    /// Đọc Scenario Mode hiện tại đang hoạt động trên phần cứng.
+    fn get_scenario_mode(&mut self) -> Result<ScenarioMode, String> {
+        Err("Unsupported".to_string())
+    }
+
+    /// Chuyển đổi Scenario Mode và tùy chọn áp lại đường cong quạt custom nếu đang bật.
+    fn set_scenario_mode(
+        &mut self,
+        _mode: ScenarioMode,
+        _keep_custom_fan: bool,
+        _last_fan_speeds: Option<(u8, u8)>,
+    ) -> Result<ScenarioSwitchResult, String> {
+        Err("Unsupported".to_string())
     }
 
     /// Tên định danh của backend phục vụ logging / hiển thị UI.
@@ -195,9 +368,10 @@ pub struct AcerWmiBackend {
     instance_relpath: BSTR,
     fan_speed_in_class: Option<IWbemClassObject>,
     fan_behavior_in_class: Option<IWbemClassObject>,
-    fan_profile_in_class: Option<IWbemClassObject>,
     fan_sys_info_in_class: Option<IWbemClassObject>,
     get_fan_speed_in_class: Option<IWbemClassObject>,
+    set_misc_setting_in_class: Option<IWbemClassObject>,
+    get_misc_setting_in_class: Option<IWbemClassObject>,
     gpu_fan_index: Option<u8>,
     pipe_fail_count: u32,
     pipe_cooldown_until: Option<std::time::Instant>,
@@ -304,9 +478,10 @@ impl AcerWmiBackend {
 
             let mut fan_speed_in_class = None;
             let mut fan_behavior_in_class = None;
-            let mut fan_profile_in_class = None;
             let mut fan_sys_info_in_class = None;
             let mut get_fan_speed_in_class = None;
+            let mut set_misc_setting_in_class = None;
+            let mut get_misc_setting_in_class = None;
 
             if let Some(cls) = class_obj {
                 let method_speed = BSTR::from("SetGamingFanSpeed");
@@ -319,11 +494,6 @@ impl AcerWmiBackend {
                 let _ = cls.GetMethod(&method_behavior, 0, &mut behavior_in, std::ptr::null_mut());
                 fan_behavior_in_class = behavior_in;
 
-                let method_profile = BSTR::from("SetGamingProfile");
-                let mut profile_in = None;
-                let _ = cls.GetMethod(&method_profile, 0, &mut profile_in, std::ptr::null_mut());
-                fan_profile_in_class = profile_in;
-
                 let method_sys_info = BSTR::from("GetGamingSysInfo");
                 let mut sys_info_in = None;
                 let _ = cls.GetMethod(&method_sys_info, 0, &mut sys_info_in, std::ptr::null_mut());
@@ -333,15 +503,26 @@ impl AcerWmiBackend {
                 let mut get_speed_in = None;
                 let _ = cls.GetMethod(&method_get_speed, 0, &mut get_speed_in, std::ptr::null_mut());
                 get_fan_speed_in_class = get_speed_in;
+
+                let method_set_misc = BSTR::from("SetGamingMiscSetting");
+                let mut set_misc_in = None;
+                let _ = cls.GetMethod(&method_set_misc, 0, &mut set_misc_in, std::ptr::null_mut());
+                set_misc_setting_in_class = set_misc_in;
+
+                let method_get_misc = BSTR::from("GetGamingMiscSetting");
+                let mut get_misc_in = None;
+                let _ = cls.GetMethod(&method_get_misc, 0, &mut get_misc_in, std::ptr::null_mut());
+                get_misc_setting_in_class = get_misc_in;
             }
 
             append_debug_log(&format!(
-                "[WMI INIT] fan_speed_in: {}, fan_behavior_in: {}, fan_profile_in: {}, fan_sys_info_in: {}, get_fan_speed_in: {}",
+                "[WMI INIT] fan_speed_in: {}, fan_behavior_in: {}, fan_sys_info_in: {}, get_fan_speed_in: {}, set_misc_setting_in: {}, get_misc_setting_in: {}",
                 fan_speed_in_class.is_some(),
                 fan_behavior_in_class.is_some(),
-                fan_profile_in_class.is_some(),
                 fan_sys_info_in_class.is_some(),
                 get_fan_speed_in_class.is_some(),
+                set_misc_setting_in_class.is_some(),
+                get_misc_setting_in_class.is_some(),
             ));
 
             let backend = Self {
@@ -349,9 +530,10 @@ impl AcerWmiBackend {
                 instance_relpath,
                 fan_speed_in_class,
                 fan_behavior_in_class,
-                fan_profile_in_class,
                 fan_sys_info_in_class,
                 get_fan_speed_in_class,
+                set_misc_setting_in_class,
+                get_misc_setting_in_class,
                 gpu_fan_index: None,
                 pipe_fail_count: 0,
                 pipe_cooldown_until: None,
@@ -488,6 +670,55 @@ impl AcerWmiBackend {
             }
         }
         None
+    }
+
+    /// Gọi `GetGamingMiscSetting` / `SetGamingMiscSetting` và trả về raw `gmOutput` (`u64`) hoặc thông báo lỗi.
+    unsafe fn call_wmi_misc_u64(
+        &self,
+        method_name: &str,
+        in_class: Option<&IWbemClassObject>,
+        input_val: u64,
+    ) -> Result<u64, String> {
+        let in_cls = in_class.ok_or_else(|| format!("{} unavailable", method_name))?;
+        let in_instance = in_cls
+            .SpawnInstance(0)
+            .map_err(|e| format!("{} SpawnInstance failed: {:?}", method_name, e))?;
+        let prop_name = BSTR::from("gmInput");
+
+        let bstr_val = BSTR::from(input_val.to_string().as_str());
+        let var_bstr = VARIANT::from(bstr_val);
+        if in_instance.Put(&prop_name, 0, &var_bstr, 0).is_err() {
+            let var_u64 = VARIANT::from(input_val);
+            if in_instance.Put(&prop_name, 0, &var_u64, 0).is_err() {
+                let var_u32 = VARIANT::from(input_val as u32);
+                in_instance
+                    .Put(&prop_name, 0, &var_u32, 0)
+                    .map_err(|e| format!("{} Put gmInput failed: {:?}", method_name, e))?;
+            }
+        }
+
+        let m_name = BSTR::from(method_name);
+        let mut out_params = None;
+        self.services
+            .ExecMethod(
+                &self.instance_relpath,
+                &m_name,
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                Some(&in_instance),
+                Some(&mut out_params),
+                None,
+            )
+            .map_err(|e| format!("{} ExecMethod failed: {:?}", method_name, e))?;
+
+        let out = out_params.ok_or_else(|| format!("{} returned no out_params", method_name))?;
+        let mut out_var = VARIANT::default();
+        out.Get(&BSTR::from("gmOutput"), 0, &mut out_var, None, None)
+            .map_err(|e| format!("{} missing gmOutput: {:?}", method_name, e))?;
+
+        let s = out_var.to_string();
+        s.parse::<u64>()
+            .map_err(|_| format!("{} invalid gmOutput '{}'", method_name, s))
     }
 
     /// Thăm dò (Probe) toàn bộ các kênh quạt và sensor phần cứng tại thời điểm khởi động
@@ -676,14 +907,77 @@ impl AcerWmiBackend {
     }
 }
 
+trait ScenarioTransport {
+    fn write_misc_scenario(&mut self, wmi_code: u8) -> Result<u8, String>;
+    fn read_misc_scenario(&mut self) -> Result<ScenarioMode, String>;
+    fn reapply_manual_fan(&mut self) -> bool;
+    fn reapply_fan_speeds(&mut self, cpu_pct: u8, gpu_pct: u8) -> bool;
+}
+
+/// Điều phối chuyển đổi Scenario Mode, chờ 120ms, đọc xác nhận từ BIOS và tùy chọn áp lại custom fan.
+fn set_scenario_mode_with<T, F>(
+    transport: &mut T,
+    mode: ScenarioMode,
+    keep_custom_fan: bool,
+    last_fan_speeds: Option<(u8, u8)>,
+    sleep_fn: F,
+) -> Result<ScenarioSwitchResult, String>
+where
+    T: ScenarioTransport,
+    F: FnOnce(std::time::Duration),
+{
+    let status = transport.write_misc_scenario(mode.to_wmi_code())?;
+    sleep_fn(std::time::Duration::from_millis(120));
+
+    let actual = transport.read_misc_scenario()?;
+    let bios_rejected = status != 0 || actual != mode;
+
+    let mut fan_reapplied = false;
+    if keep_custom_fan {
+        if let Some((cpu_pct, gpu_pct)) = last_fan_speeds {
+            let manual_ok = transport.reapply_manual_fan();
+            let speeds_ok = transport.reapply_fan_speeds(cpu_pct, gpu_pct);
+            fan_reapplied = manual_ok && speeds_ok;
+        }
+    }
+
+    Ok(ScenarioSwitchResult {
+        requested: mode,
+        actual,
+        bios_rejected,
+        fan_reapplied,
+    })
+}
+
+impl ScenarioTransport for AcerWmiBackend {
+    fn write_misc_scenario(&mut self, wmi_code: u8) -> Result<u8, String> {
+        let input = pack_misc_setting_input(WMI_MISC_PREDATOR_MODE, wmi_code);
+        let raw = unsafe {
+            self.call_wmi_misc_u64(
+                "SetGamingMiscSetting",
+                self.set_misc_setting_in_class.as_ref(),
+                input,
+            )
+        }?;
+        Ok((raw & 0xFF) as u8)
+    }
+
+    fn read_misc_scenario(&mut self) -> Result<ScenarioMode, String> {
+        self.get_scenario_mode()
+    }
+
+    fn reapply_manual_fan(&mut self) -> bool {
+        self.set_manual_mode()
+    }
+
+    fn reapply_fan_speeds(&mut self, cpu_pct: u8, gpu_pct: u8) -> bool {
+        self.set_speeds(cpu_pct, gpu_pct)
+    }
+}
+
 impl FanController for AcerWmiBackend {
     fn set_manual_mode(&mut self) -> bool {
         unsafe {
-            let _ = self.call_wmi_method_u64(
-                "SetGamingProfile",
-                self.fan_profile_in_class.as_ref(),
-                2, // Balanced / Custom
-            );
             // Gửi cả định dạng full-mask (0xFF000F) và legacy (0xC30009) để đảm bảo mở khóa mọi kênh
             let ok_custom = self.call_wmi_method_u64(
                 "SetGamingFanBehavior",
@@ -701,11 +995,6 @@ impl FanController for AcerWmiBackend {
 
     fn set_auto_mode(&mut self) -> bool {
         unsafe {
-            let _ = self.call_wmi_method_u64(
-                "SetGamingProfile",
-                self.fan_profile_in_class.as_ref(),
-                2, // Balanced / Auto
-            );
             let ok_auto = self.call_wmi_method_u64(
                 "SetGamingFanBehavior",
                 self.fan_behavior_in_class.as_ref(),
@@ -721,14 +1010,9 @@ impl FanController for AcerWmiBackend {
     }
 
     fn set_speeds(&mut self, cpu_pct: u8, gpu_pct: u8) -> bool {
+        // Chỉ gọi SetGamingFanBehavior (TURBO/CUSTOM) + SetGamingFanSpeed để giữ nguyên Scenario Mode hiện hành
         if cpu_pct >= 98 && gpu_pct >= 98 {
-            // Chế độ Turbo tối đa (100%): gọi SetGamingProfile(4 - Turbo) + SetGamingFanBehavior(Turbo)
             unsafe {
-                let _ = self.call_wmi_method_u64(
-                    "SetGamingProfile",
-                    self.fan_profile_in_class.as_ref(),
-                    4, // Turbo Profile
-                );
                 let _ = self.call_wmi_method_u64(
                     "SetGamingFanBehavior",
                     self.fan_behavior_in_class.as_ref(),
@@ -740,33 +1024,8 @@ impl FanController for AcerWmiBackend {
                     ACER_FAN_BEHAVIOR_TURBO_LEGACY,
                 );
             }
-        } else if cpu_pct <= 25 && gpu_pct <= 25 {
-            // Chế độ Silent (25%): gọi SetGamingProfile(1 - Quiet) + SetGamingFanBehavior(Custom)
-            unsafe {
-                let _ = self.call_wmi_method_u64(
-                    "SetGamingProfile",
-                    self.fan_profile_in_class.as_ref(),
-                    1, // Quiet Profile
-                );
-                let _ = self.call_wmi_method_u64(
-                    "SetGamingFanBehavior",
-                    self.fan_behavior_in_class.as_ref(),
-                    ACER_FAN_BEHAVIOR_CUSTOM,
-                );
-                let _ = self.call_wmi_method_u64(
-                    "SetGamingFanBehavior",
-                    self.fan_behavior_in_class.as_ref(),
-                    ACER_FAN_BEHAVIOR_CUSTOM_LEGACY,
-                );
-            }
         } else {
-            // Chế độ Active Curve thông thường: đặt Balanced Profile (2) + Custom Fan Behavior
             unsafe {
-                let _ = self.call_wmi_method_u64(
-                    "SetGamingProfile",
-                    self.fan_profile_in_class.as_ref(),
-                    2, // Balanced Profile
-                );
                 let _ = self.call_wmi_method_u64(
                     "SetGamingFanBehavior",
                     self.fan_behavior_in_class.as_ref(),
@@ -842,6 +1101,83 @@ impl FanController for AcerWmiBackend {
         // AcerGamingFunction hỗ trợ GetGamingSysInfo, nhưng trả về qua custom bitmask tuỳ đời máy.
         // Trả về None để hệ thống ưu tiên sử dụng sensor.rs (NVML + ACPI WMI chuẩn).
         None
+    }
+
+    fn get_supported_scenario_modes(&mut self) -> Result<u8, String> {
+        let res = unsafe {
+            self.call_wmi_misc_u64(
+                "GetGamingMiscSetting",
+                self.get_misc_setting_in_class.as_ref(),
+                WMI_MISC_SUPPORTED_PROFILES as u64,
+            )
+        };
+        match res {
+            Ok(raw) => Ok(parse_supported_profiles_bitmap(raw)),
+            Err(e) => {
+                append_debug_log(&format!("[SCENARIO ERR] get_supported_scenario_modes: {}", e));
+                Err(e)
+            }
+        }
+    }
+
+    fn get_scenario_mode(&mut self) -> Result<ScenarioMode, String> {
+        let raw = unsafe {
+            self.call_wmi_misc_u64(
+                "GetGamingMiscSetting",
+                self.get_misc_setting_in_class.as_ref(),
+                WMI_MISC_PREDATOR_MODE as u64,
+            )
+        };
+        let raw = match raw {
+            Ok(v) => v,
+            Err(e) => {
+                append_debug_log(&format!("[SCENARIO ERR] get_scenario_mode: {}", e));
+                return Err(e);
+            }
+        };
+        let code = match unpack_misc_setting_output(raw) {
+            Ok(c) => c,
+            Err(status) => {
+                let msg = format!("GetGamingMiscSetting(0x0B) status=0x{:02X}", status);
+                append_debug_log(&format!("[SCENARIO ERR] {}", msg));
+                return Err(msg);
+            }
+        };
+        ScenarioMode::from_wmi_code(code).ok_or_else(|| {
+            let msg = format!("Unknown scenario WMI code: 0x{:02X}", code);
+            append_debug_log(&format!("[SCENARIO ERR] {}", msg));
+            msg
+        })
+    }
+
+    fn set_scenario_mode(
+        &mut self,
+        mode: ScenarioMode,
+        keep_custom_fan: bool,
+        last_fan_speeds: Option<(u8, u8)>,
+    ) -> Result<ScenarioSwitchResult, String> {
+        let res = set_scenario_mode_with(
+            self,
+            mode,
+            keep_custom_fan,
+            last_fan_speeds,
+            std::thread::sleep,
+        );
+        match &res {
+            Ok(r) => append_debug_log(&format!(
+                "[SCENARIO] req={} actual={} rejected={} fan_reapplied={}",
+                r.requested.display_name(),
+                r.actual.display_name(),
+                r.bios_rejected,
+                r.fan_reapplied
+            )),
+            Err(e) => append_debug_log(&format!(
+                "[SCENARIO ERR] req={} err={}",
+                mode.display_name(),
+                e
+            )),
+        }
+        res
     }
 
     fn name(&self) -> &'static str {
@@ -1118,6 +1454,23 @@ impl FanController for DirectEcBackend {
         }
     }
 
+    fn get_supported_scenario_modes(&mut self) -> Result<u8, String> {
+        Err("Unsupported on DirectEC".to_string())
+    }
+
+    fn get_scenario_mode(&mut self) -> Result<ScenarioMode, String> {
+        Err("Unsupported on DirectEC".to_string())
+    }
+
+    fn set_scenario_mode(
+        &mut self,
+        _mode: ScenarioMode,
+        _keep_custom_fan: bool,
+        _last_fan_speeds: Option<(u8, u8)>,
+    ) -> Result<ScenarioSwitchResult, String> {
+        Err("Unsupported on DirectEC".to_string())
+    }
+
     fn name(&self) -> &'static str {
         "Direct EC Port I/O (0x62/0x66)"
     }
@@ -1260,5 +1613,185 @@ mod tests {
                 std::path::PathBuf::from("C:\\Windows\\System32\\inpoutx64.dll"),
             ]
         );
+    }
+
+    struct MockScenarioBackend {
+        write_status: u8,
+        readback_mode: ScenarioMode,
+        manual_called: bool,
+        applied_speeds: Option<(u8, u8)>,
+        last_written_code: Option<u8>,
+    }
+
+    impl MockScenarioBackend {
+        fn new(write_status: u8, readback_mode: ScenarioMode) -> Self {
+            Self {
+                write_status,
+                readback_mode,
+                manual_called: false,
+                applied_speeds: None,
+                last_written_code: None,
+            }
+        }
+    }
+
+    impl ScenarioTransport for MockScenarioBackend {
+        fn write_misc_scenario(&mut self, wmi_code: u8) -> Result<u8, String> {
+            self.last_written_code = Some(wmi_code);
+            Ok(self.write_status)
+        }
+
+        fn read_misc_scenario(&mut self) -> Result<ScenarioMode, String> {
+            Ok(self.readback_mode)
+        }
+
+        fn reapply_manual_fan(&mut self) -> bool {
+            self.manual_called = true;
+            true
+        }
+
+        fn reapply_fan_speeds(&mut self, cpu_pct: u8, gpu_pct: u8) -> bool {
+            self.applied_speeds = Some((cpu_pct, gpu_pct));
+            true
+        }
+    }
+
+    impl FanController for MockScenarioBackend {
+        fn set_manual_mode(&mut self) -> bool {
+            self.reapply_manual_fan()
+        }
+
+        fn set_auto_mode(&mut self) -> bool {
+            true
+        }
+
+        fn set_speeds(&mut self, cpu_pct: u8, gpu_pct: u8) -> bool {
+            self.reapply_fan_speeds(cpu_pct, gpu_pct)
+        }
+
+        fn read_temps(&mut self) -> Option<(u32, u32)> {
+            None
+        }
+
+        fn set_scenario_mode(
+            &mut self,
+            mode: ScenarioMode,
+            keep_custom_fan: bool,
+            last_fan_speeds: Option<(u8, u8)>,
+        ) -> Result<ScenarioSwitchResult, String> {
+            set_scenario_mode_with(self, mode, keep_custom_fan, last_fan_speeds, |_| {})
+        }
+
+        fn name(&self) -> &'static str {
+            "MockScenarioBackend"
+        }
+    }
+
+    #[test]
+    fn test_scenario_mode_wmi_bit_packing() {
+        assert_eq!(
+            pack_misc_setting_input(WMI_MISC_PREDATOR_MODE, ScenarioMode::Quiet.to_wmi_code()),
+            0x000B
+        );
+        assert_eq!(
+            pack_misc_setting_input(WMI_MISC_PREDATOR_MODE, ScenarioMode::Balanced.to_wmi_code()),
+            0x010B
+        );
+        assert_eq!(
+            pack_misc_setting_input(WMI_MISC_PREDATOR_MODE, ScenarioMode::Performance.to_wmi_code()),
+            0x040B
+        );
+        assert_eq!(
+            pack_misc_setting_input(WMI_MISC_PREDATOR_MODE, ScenarioMode::Turbo.to_wmi_code()),
+            0x050B
+        );
+
+        assert_eq!(unpack_misc_setting_output(0x0500), Ok(0x05));
+        assert_eq!(unpack_misc_setting_output(0x0000), Ok(0x00));
+        assert_eq!(unpack_misc_setting_output(0x0001), Err(0x01));
+
+        assert_eq!(parse_supported_profiles_bitmap(0x7300), ScenarioMode::ALL_MASK);
+        assert_eq!(
+            parse_supported_profiles_bitmap(0x0300),
+            ScenarioMode::Quiet.mask_bit() | ScenarioMode::Balanced.mask_bit()
+        );
+        assert_eq!(parse_supported_profiles_bitmap(0x0001), ScenarioMode::ALL_MASK);
+
+        assert_eq!(ScenarioMode::from_wmi_code(0x00), Some(ScenarioMode::Quiet));
+        assert_eq!(ScenarioMode::from_wmi_code(0x01), Some(ScenarioMode::Balanced));
+        assert_eq!(ScenarioMode::from_wmi_code(0x04), Some(ScenarioMode::Performance));
+        assert_eq!(ScenarioMode::from_wmi_code(0x05), Some(ScenarioMode::Turbo));
+        assert_eq!(ScenarioMode::from_wmi_code(0x02), None);
+
+        for mode in ScenarioMode::ALL {
+            assert_eq!(ScenarioMode::from_u8(mode.to_u8()), mode);
+            assert_eq!(ScenarioMode::from_str_lossy(mode.as_str()), mode);
+            assert_eq!(ScenarioMode::from_str_lossy(mode.display_name()), mode);
+        }
+    }
+
+    #[test]
+    fn test_scenario_switch_reapplies_custom_fan_curve() {
+        let mut mock_keep = MockScenarioBackend::new(0x00, ScenarioMode::Performance);
+        let mut slept = None;
+        let res_keep = set_scenario_mode_with(
+            &mut mock_keep,
+            ScenarioMode::Performance,
+            true,
+            Some((65, 78)),
+            |d| slept = Some(d),
+        )
+        .expect("switch should succeed");
+
+        assert_eq!(slept, Some(std::time::Duration::from_millis(120)));
+        assert_eq!(mock_keep.last_written_code, Some(0x04));
+        assert_eq!(
+            res_keep,
+            ScenarioSwitchResult {
+                requested: ScenarioMode::Performance,
+                actual: ScenarioMode::Performance,
+                bios_rejected: false,
+                fan_reapplied: true,
+            }
+        );
+        assert!(mock_keep.manual_called);
+        assert_eq!(mock_keep.applied_speeds, Some((65, 78)));
+
+        let mut mock_no_keep = MockScenarioBackend::new(0x00, ScenarioMode::Quiet);
+        let res_no_keep = mock_no_keep
+            .set_scenario_mode(ScenarioMode::Quiet, false, Some((65, 78)))
+            .expect("switch without keep_custom_fan should succeed");
+        assert_eq!(
+            res_no_keep,
+            ScenarioSwitchResult {
+                requested: ScenarioMode::Quiet,
+                actual: ScenarioMode::Quiet,
+                bios_rejected: false,
+                fan_reapplied: false,
+            }
+        );
+        assert!(!mock_no_keep.manual_called);
+        assert_eq!(mock_no_keep.applied_speeds, None);
+    }
+
+    #[test]
+    fn test_scenario_switch_detects_bios_rejection() {
+        let mut mock = MockScenarioBackend::new(0x01, ScenarioMode::Balanced);
+        let res = mock
+            .set_scenario_mode(ScenarioMode::Turbo, false, None)
+            .expect("readback succeeds even when BIOS rejects");
+        assert_eq!(mock.last_written_code, Some(0x05));
+        assert_eq!(res.requested, ScenarioMode::Turbo);
+        assert_eq!(res.actual, ScenarioMode::Balanced);
+        assert!(res.bios_rejected);
+        assert!(!res.fan_reapplied);
+
+        // Also test when WMI status returns 0 but BIOS reverts/keeps Balanced instead of Turbo
+        let mut mock_silent_reject = MockScenarioBackend::new(0x00, ScenarioMode::Balanced);
+        let res_silent = mock_silent_reject
+            .set_scenario_mode(ScenarioMode::Turbo, false, None)
+            .expect("readback succeeds");
+        assert!(res_silent.bios_rejected);
+        assert_eq!(res_silent.actual, ScenarioMode::Balanced);
     }
 }

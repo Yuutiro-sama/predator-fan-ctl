@@ -191,6 +191,21 @@ fn default_service_name() -> String {
     "PredatorSenseService".to_string()
 }
 
+fn default_scenario_mode() -> String {
+    "Balanced".to_string()
+}
+
+/// Chuẩn hóa chuỗi chế độ hiệu năng hệ thống (không phân biệt hoa/thường) về giá trị hợp lệ.
+pub fn normalize_scenario_mode(raw: &str) -> &'static str {
+    match raw.trim().to_lowercase().as_str() {
+        "quiet" | "im lang" | "im lặng" | "silent" => "Quiet",
+        "balanced" => "Balanced",
+        "performance" => "Performance",
+        "turbo" => "Turbo",
+        _ => "Balanced",
+    }
+}
+
 fn default_cpu_curve() -> Vec<CurvePoint> {
     vec![
         CurvePoint::new(40, 20),
@@ -216,6 +231,9 @@ pub struct Config {
 
     #[serde(default = "default_backend")]
     pub backend: String,
+
+    #[serde(default = "default_scenario_mode")]
+    pub scenario_mode: String,
 
     #[serde(default = "default_manage_predator_service")]
     pub manage_predator_service: bool,
@@ -244,6 +262,7 @@ impl Default for Config {
         Self {
             poll_interval_ms: default_poll_interval_ms(),
             backend: default_backend(),
+            scenario_mode: default_scenario_mode(),
             manage_predator_service: default_manage_predator_service(),
             service_name: default_service_name(),
             ec_registers: EcRegistersConfig::default(),
@@ -277,6 +296,8 @@ impl Config {
         } else {
             self.backend = backend_lower;
         }
+
+        self.scenario_mode = normalize_scenario_mode(&self.scenario_mode).to_string();
 
         // Sắp xếp tăng dần theo nhiệt độ
         self.cpu_curve.sort_by_key(|p| p.temp);
@@ -662,5 +683,43 @@ retention_days = 9999
         assert_eq!(loaded.logging, cfg.logging);
 
         let _ = fs::remove_file(test_file);
+    }
+
+    #[test]
+    fn test_scenario_mode_config_default_and_backward_compat() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.scenario_mode, "Balanced");
+
+        let legacy_toml = r#"
+poll_interval_ms = 1000
+backend = "wmi"
+manage_predator_service = false
+service_name = "PredatorSenseService"
+"#;
+        let parsed_legacy = Config::parse_str(legacy_toml)
+            .expect("Phải parse thành công TOML cũ không có scenario_mode");
+        assert_eq!(parsed_legacy.scenario_mode, "Balanced");
+
+        assert_eq!(normalize_scenario_mode("quiet"), "Quiet");
+        assert_eq!(normalize_scenario_mode("im lang"), "Quiet");
+        assert_eq!(normalize_scenario_mode("IM LẶNG"), "Quiet");
+        assert_eq!(normalize_scenario_mode("Silent"), "Quiet");
+        assert_eq!(normalize_scenario_mode("balanced"), "Balanced");
+        assert_eq!(normalize_scenario_mode("PERFORMANCE"), "Performance");
+        assert_eq!(normalize_scenario_mode("Turbo"), "Turbo");
+        assert_eq!(normalize_scenario_mode("InvalidMode"), "Balanced");
+        assert_eq!(normalize_scenario_mode(""), "Balanced");
+
+        for (raw, expected) in [
+            ("quiet", "Quiet"),
+            ("PERFORMANCE", "Performance"),
+            ("Turbo", "Turbo"),
+            ("InvalidMode", "Balanced"),
+            ("", "Balanced"),
+        ] {
+            let toml_str = format!("scenario_mode = \"{}\"", raw);
+            let parsed = Config::parse_str(&toml_str).expect("Phải parse được scenario_mode");
+            assert_eq!(parsed.scenario_mode, expected);
+        }
     }
 }

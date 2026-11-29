@@ -28,13 +28,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use predator_fan_ctl::config::Config;
 use predator_fan_ctl::curve::evaluate_curve;
 use predator_fan_ctl::fan_backend::{
-    AcerWmiBackend, DirectEcBackend, EcRegisterMap, FanController,
+    AcerWmiBackend, DirectEcBackend, EcRegisterMap, FanController, ScenarioMode,
+    ScenarioSwitchResult,
 };
 use predator_fan_ctl::governor::{ThermalCapPhase, ThermalGovernor};
 use predator_fan_ctl::logger::{current_epoch_secs, TelemetryLogRecord, TelemetryLogger};
 use predator_fan_ctl::scm::ServiceGuard;
 use predator_fan_ctl::sensor::SystemTelemetryReader;
-use predator_fan_ctl::tray::{FanProfile, TrayCommand, TrayManager};
+use predator_fan_ctl::tray::{FanProfile, TrayCommand, TrayHandle, TrayManager};
 
 /// Cờ báo hiệu yêu cầu dừng toàn hệ thống
 static GLOBAL_RUNNING: AtomicBool = AtomicBool::new(true);
@@ -99,6 +100,55 @@ fn build_telemetry_log_record(
         gov_phase,
         gov_cap_mhz,
         gov_epp: current_epp.min(255) as u8,
+    }
+}
+
+/// Áp dụng chuyển đổi Scenario Mode qua backend, đồng bộ trạng thái UI & thông báo BIOS từ chối (nếu có).
+fn apply_scenario_mode_change(
+    backend: &mut dyn FanController,
+    tray_handle: &TrayHandle,
+    mode: ScenarioMode,
+    keep_custom_fan: bool,
+    last_cpu_speed: u8,
+    last_gpu_speed: u8,
+) -> Option<ScenarioSwitchResult> {
+    let valid_last_speeds = if last_cpu_speed <= 100 && last_gpu_speed <= 100 {
+        Some((last_cpu_speed, last_gpu_speed))
+    } else {
+        None
+    };
+
+    match backend.set_scenario_mode(mode, keep_custom_fan, valid_last_speeds) {
+        Ok(res) => {
+            tray_handle.set_scenario_mode(res.actual);
+            if res.bios_rejected {
+                tray_handle.set_scenario_notice(Some(format!(
+                    "BIOS giữ {} (cần cắm sạc AC)",
+                    res.actual.display_name()
+                )));
+                println!(
+                    "[SCENARIO] Requested {} but BIOS kept {} (AC power required)",
+                    res.requested.display_name(),
+                    res.actual.display_name()
+                );
+            } else {
+                tray_handle.set_scenario_notice(None);
+                println!(
+                    "[SCENARIO] Switched to {} (fan_reapplied: {})",
+                    res.actual.display_name(),
+                    res.fan_reapplied
+                );
+            }
+            Some(res)
+        }
+        Err(e) => {
+            eprintln!(
+                "[SCENARIO WARN] Could not set scenario mode {}: {}",
+                mode.display_name(),
+                e
+            );
+            None
+        }
     }
 }
 
@@ -417,6 +467,11 @@ fn main() {
         println!("[CONTROLLER] Active Backend: {}", backend.name());
         backend.set_manual_mode();
 
+        let supported_mask = backend
+            .get_supported_scenario_modes()
+            .unwrap_or(ScenarioMode::ALL_MASK);
+        worker_tray_handle.set_supported_scenario_mask(supported_mask);
+
         // Khởi tạo Trình đọc telemetry toàn diện (NVML FFI cho GPU, ACPI cho CPU Temp, PowrProf cho CPU Clock, PDH cho CPU Power, WMI/Pipe cho Sys Temp)
         let mut telemetry_reader = SystemTelemetryReader::new();
         let (init_cpu_t, init_gpu_t, init_sys_t, init_cpu_power, init_gpu_power, init_cpu_mhz, init_gpu_mhz) =
@@ -430,36 +485,24 @@ fn main() {
         let mut last_cpu_speed = evaluate_curve(&worker_config.cpu_curve, init_cpu_t);
         let mut last_gpu_speed = evaluate_curve(&worker_config.gpu_curve, init_gpu_t);
         backend.set_speeds(last_cpu_speed, last_gpu_speed);
+
+        let desired_mode = ScenarioMode::from_str_lossy(&worker_config.scenario_mode);
+        let _ = apply_scenario_mode_change(
+            &mut *backend,
+            &worker_tray_handle,
+            desired_mode,
+            true,
+            last_cpu_speed,
+            last_gpu_speed,
+        );
+
         let (init_cpu_rpm, init_gpu_rpm) = backend.read_fan_rpms().unwrap_or((0, 0));
         worker_tray_handle.update_full_status(
             init_cpu_t, last_cpu_speed, init_gpu_t, last_gpu_speed, init_cpu_rpm, init_gpu_rpm,
             init_cpu_power, init_gpu_power, init_cpu_mhz, init_gpu_mhz,
         );
         worker_tray_handle.update_system_temp(init_sys_t);
-
-        let init_tip = if init_sys_t > 0 {
-            format!(
-                "CPU: {}°C {:.1}W {:.2}GHz | GPU: {}°C {:.1}W {:.2}GHz | Sys: {}°C",
-                init_cpu_t,
-                init_cpu_power as f32 / 10.0,
-                init_cpu_mhz as f32 / 1000.0,
-                init_gpu_t,
-                init_gpu_power as f32 / 10.0,
-                init_gpu_mhz as f32 / 1000.0,
-                init_sys_t,
-            )
-        } else {
-            format!(
-                "CPU: {}°C {:.1}W {:.2}GHz | GPU: {}°C {:.1}W {:.2}GHz",
-                init_cpu_t,
-                init_cpu_power as f32 / 10.0,
-                init_cpu_mhz as f32 / 1000.0,
-                init_gpu_t,
-                init_gpu_power as f32 / 10.0,
-                init_gpu_mhz as f32 / 1000.0,
-            )
-        };
-        worker_tray_handle.update_tooltip(&init_tip);
+        worker_tray_handle.update_status_tooltip();
         if let Ok(mut hist) = worker_telemetry.try_lock() {
             hist.push(
                 init_cpu_t as u8, init_gpu_t as u8, init_sys_t as u8, last_cpu_speed, last_gpu_speed,
@@ -479,6 +522,7 @@ fn main() {
             governor.config.target_temp, governor.resolve_cap_mhz(), governor.config.enabled);
 
         let mut last_watchdog_refresh = Instant::now();
+        let mut last_scenario_sync = Instant::now();
         let mut tick_count: u64 = 0;
         let mut log_tick_counter: u64 = 0;
 
@@ -535,6 +579,23 @@ fn main() {
                             }
                         }
                     }
+                    TrayCommand::SetScenarioMode(mode) => {
+                        if let Some(res) = apply_scenario_mode_change(
+                            &mut *backend,
+                            &worker_tray_handle,
+                            mode,
+                            true,
+                            last_cpu_speed,
+                            last_gpu_speed,
+                        ) {
+                            if !res.bios_rejected {
+                                worker_config.scenario_mode = res.actual.as_str().to_string();
+                                let _ = worker_config
+                                    .save_to(&predator_fan_ctl::config::get_config_path());
+                            }
+                        }
+                        worker_tray_handle.update_status_tooltip();
+                    }
                     TrayCommand::ReloadConfig => {
                         let config_path = predator_fan_ctl::config::get_config_path();
                         let reloaded = Config::load_or_default(&config_path);
@@ -555,6 +616,21 @@ fn main() {
                             reloaded.logging.interval_secs,
                             worker_logger.active_log_dir().display()
                         );
+                        if ScenarioMode::from_str_lossy(&reloaded.scenario_mode)
+                            != ScenarioMode::from_str_lossy(&worker_config.scenario_mode)
+                        {
+                            let desired_mode =
+                                ScenarioMode::from_str_lossy(&reloaded.scenario_mode);
+                            let _ = apply_scenario_mode_change(
+                                &mut *backend,
+                                &worker_tray_handle,
+                                desired_mode,
+                                true,
+                                last_cpu_speed,
+                                last_gpu_speed,
+                            );
+                            worker_tray_handle.update_status_tooltip();
+                        }
                         worker_config = reloaded;
                         last_cpu_speed = 255;
                         last_gpu_speed = 255;
@@ -663,30 +739,8 @@ fn main() {
                     );
                 }
 
-                // Cập nhật tooltip khay hệ thống hiển thị: "CPU: XX°C XX.XW X.XXGHz | GPU: XX°C XX.XW X.XXGHz (| Sys: ZZ°C)"
-                let tip = if system_temp > 0 {
-                    format!(
-                        "CPU: {}°C {:.1}W {:.2}GHz | GPU: {}°C {:.1}W {:.2}GHz | Sys: {}°C",
-                        cpu_temp,
-                        cpu_power as f32 / 10.0,
-                        cpu_mhz as f32 / 1000.0,
-                        gpu_temp,
-                        gpu_power as f32 / 10.0,
-                        gpu_mhz as f32 / 1000.0,
-                        system_temp,
-                    )
-                } else {
-                    format!(
-                        "CPU: {}°C {:.1}W {:.2}GHz | GPU: {}°C {:.1}W {:.2}GHz",
-                        cpu_temp,
-                        cpu_power as f32 / 10.0,
-                        cpu_mhz as f32 / 1000.0,
-                        gpu_temp,
-                        gpu_power as f32 / 10.0,
-                        gpu_mhz as f32 / 1000.0,
-                    )
-                };
-                worker_tray_handle.update_tooltip(&tip);
+                // Cập nhật tooltip khay hệ thống hiển thị: "[Mode] CPU: XX°C XX.XW X.XXGHz | GPU: XX°C XX.XW X.XXGHz (| Sys: ZZ°C)"
+                worker_tray_handle.update_status_tooltip();
 
                 if worker_config.logging.enabled {
                     let interval = worker_config.logging.interval_secs.max(1);
@@ -713,6 +767,23 @@ fn main() {
                         worker_logger.try_log(rec);
                     }
                     log_tick_counter = log_tick_counter.wrapping_add(1);
+                }
+            }
+
+            // Đồng bộ định kỳ mỗi ~5 giây với phím cứng Mode trên bàn phím
+            if last_scenario_sync.elapsed() >= Duration::from_secs(5) {
+                last_scenario_sync = Instant::now();
+                if let Ok(hw_mode) = backend.get_scenario_mode() {
+                    if hw_mode != worker_tray_handle.get_scenario_mode() {
+                        worker_tray_handle.set_scenario_mode(hw_mode);
+                        last_cpu_speed = 255;
+                        last_gpu_speed = 255;
+                        worker_tray_handle.update_status_tooltip();
+                        println!(
+                            "[SCENARIO] Hardware mode key synced to {} (forcing fan refresh)",
+                            hw_mode.display_name()
+                        );
+                    }
                 }
             }
 

@@ -1,6 +1,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::fan_backend::ScenarioMode;
 
 use windows::core::{w, PCWSTR, Result};
 use windows::Win32::Foundation::*;
@@ -64,6 +67,10 @@ pub const IDM_TOGGLE_GOVERNOR: usize = 1008;
 pub const IDM_SHOW_TEMP_CHART: usize = 1050;
 pub const IDM_OPEN_LOG_DIR: usize = 1051;
 pub const IDM_EXPORT_CSV_1H: usize = 1052;
+pub const IDM_SCENARIO_QUIET: usize = 1060;
+pub const IDM_SCENARIO_BALANCED: usize = 1061;
+pub const IDM_SCENARIO_PERFORMANCE: usize = 1062;
+pub const IDM_SCENARIO_TURBO: usize = 1063;
 
 /// Các Profile hoạt động của quạt Acer Predator
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +99,7 @@ impl FanProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     SetProfile(FanProfile),
+    SetScenarioMode(ScenarioMode),
     ReloadConfig,
     OpenCurveDialog,
     ShowTempChart,
@@ -109,6 +117,9 @@ pub struct TrayState {
     pub cpu_rpm: AtomicU32,
     pub gpu_rpm: AtomicU32,
     pub active_profile: AtomicU8,
+    pub scenario_mode: AtomicU8,
+    pub supported_scenario_mask: AtomicU8,
+    pub scenario_notice: Mutex<Option<(String, Instant)>>,
     pub governor_enabled: AtomicBool,
     pub governor_target_temp: AtomicU32,
     pub governor_epp: AtomicU32,
@@ -131,6 +142,9 @@ impl Default for TrayState {
             cpu_rpm: AtomicU32::new(0),
             gpu_rpm: AtomicU32::new(0),
             active_profile: AtomicU8::new(FanProfile::ActiveCurve.to_u8()),
+            scenario_mode: AtomicU8::new(ScenarioMode::Balanced.to_u8()),
+            supported_scenario_mask: AtomicU8::new(ScenarioMode::ALL_MASK),
+            scenario_notice: Mutex::new(None),
             governor_enabled: AtomicBool::new(true),
             governor_target_temp: AtomicU32::new(80),
             governor_epp: AtomicU32::new(25),
@@ -229,6 +243,38 @@ impl TrayState {
         FanProfile::from_u8(self.active_profile.load(Ordering::SeqCst))
     }
 
+    pub fn set_scenario_mode(&self, mode: ScenarioMode) {
+        self.scenario_mode.store(mode.to_u8(), Ordering::SeqCst);
+    }
+
+    pub fn get_scenario_mode(&self) -> ScenarioMode {
+        ScenarioMode::from_u8(self.scenario_mode.load(Ordering::SeqCst))
+    }
+
+    pub fn set_supported_scenario_mask(&self, mask: u8) {
+        self.supported_scenario_mask.store(mask, Ordering::Relaxed);
+    }
+
+    pub fn get_supported_scenario_mask(&self) -> u8 {
+        self.supported_scenario_mask.load(Ordering::Relaxed)
+    }
+
+    pub fn set_scenario_notice(&self, notice: Option<String>) {
+        let mut guard = self.scenario_notice.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = notice.map(|msg| (msg, Instant::now()));
+    }
+
+    pub fn get_active_scenario_notice(&self) -> Option<String> {
+        let mut guard = self.scenario_notice.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref msg, ts)) = *guard {
+            if ts.elapsed() < Duration::from_secs(6) {
+                return Some(msg.clone());
+            }
+            *guard = None;
+        }
+        None
+    }
+
     pub fn get_status(&self) -> (u32, u8, u32, u8) {
         (
             self.cpu_temp.load(Ordering::Relaxed),
@@ -257,14 +303,16 @@ impl TrayState {
         self.system_temp.load(Ordering::Relaxed)
     }
 
-    /// Định dạng chuỗi tooltip hiển thị chi tiết: CPU: XX°C XX.XW X.XXGHz | GPU: XX°C XX.XW X.XXGHz (| Sys: ZZ°C)
+    /// Định dạng chuỗi tooltip hiển thị chi tiết: [Mode] CPU: XX°C XX.XW X.XXGHz | GPU: XX°C XX.XW X.XXGHz (| Sys: ZZ°C)
     pub fn format_tooltip(&self) -> String {
+        let mode_name = self.get_scenario_mode().display_name();
         let (cpu_temp, _cpu_speed, gpu_temp, _gpu_speed) = self.get_status();
         let (cpu_power_dw, gpu_power_dw, cpu_mhz, gpu_mhz) = self.get_metrics();
         let sys_temp = self.get_system_temp();
-        if sys_temp > 0 {
+        let mut tip = if sys_temp > 0 {
             format!(
-                "CPU: {}°C {:.1}W {:.2}GHz | GPU: {}°C {:.1}W {:.2}GHz | Sys: {}°C",
+                "[{}] CPU: {}°C {:.1}W {:.2}GHz | GPU: {}°C {:.1}W {:.2}GHz | Sys: {}°C",
+                mode_name,
                 cpu_temp,
                 cpu_power_dw as f32 / 10.0,
                 cpu_mhz as f32 / 1000.0,
@@ -275,7 +323,8 @@ impl TrayState {
             )
         } else {
             format!(
-                "CPU: {}°C {:.1}W {:.2}GHz | GPU: {}°C {:.1}W {:.2}GHz",
+                "[{}] CPU: {}°C {:.1}W {:.2}GHz | GPU: {}°C {:.1}W {:.2}GHz",
+                mode_name,
                 cpu_temp,
                 cpu_power_dw as f32 / 10.0,
                 cpu_mhz as f32 / 1000.0,
@@ -283,7 +332,21 @@ impl TrayState {
                 gpu_power_dw as f32 / 10.0,
                 gpu_mhz as f32 / 1000.0,
             )
+        };
+        if tip.chars().count() > 127 || tip.encode_utf16().count() > 127 {
+            let mut truncated = String::new();
+            let mut utf16_len = 0usize;
+            for ch in tip.chars() {
+                let ch_len = ch.len_utf16();
+                if utf16_len + ch_len > 127 {
+                    break;
+                }
+                truncated.push(ch);
+                utf16_len += ch_len;
+            }
+            tip = truncated;
         }
+        tip
     }
 }
 
@@ -387,6 +450,30 @@ impl TrayHandle {
 
     pub fn get_profile(&self) -> FanProfile {
         self.state.get_profile()
+    }
+
+    pub fn set_scenario_mode(&self, mode: ScenarioMode) {
+        self.state.set_scenario_mode(mode);
+    }
+
+    pub fn get_scenario_mode(&self) -> ScenarioMode {
+        self.state.get_scenario_mode()
+    }
+
+    pub fn set_supported_scenario_mask(&self, mask: u8) {
+        self.state.set_supported_scenario_mask(mask);
+    }
+
+    pub fn get_supported_scenario_mask(&self) -> u8 {
+        self.state.get_supported_scenario_mask()
+    }
+
+    pub fn set_scenario_notice(&self, notice: Option<String>) {
+        self.state.set_scenario_notice(notice);
+    }
+
+    pub fn get_active_scenario_notice(&self) -> Option<String> {
+        self.state.get_active_scenario_notice()
     }
 
     pub fn get_status(&self) -> (u32, u8, u32, u8) {
@@ -839,6 +926,30 @@ unsafe fn show_tray_menu(
 
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
+    // 2.5. Lựa chọn Scenario Mode hệ thống (Quiet / Balanced / Performance / Turbo)
+    let current_scenario = state.get_scenario_mode();
+    let supported_mask = state.get_supported_scenario_mask();
+    let scenario_items = [
+        (ScenarioMode::Quiet, IDM_SCENARIO_QUIET, w!("Mode: Im lặng (Quiet)")),
+        (ScenarioMode::Balanced, IDM_SCENARIO_BALANCED, w!("Mode: Cân bằng (Balanced)")),
+        (ScenarioMode::Performance, IDM_SCENARIO_PERFORMANCE, w!("Mode: Hiệu năng (Performance)")),
+        (ScenarioMode::Turbo, IDM_SCENARIO_TURBO, w!("Mode: Turbo (Tối đa)")),
+    ];
+    for (mode, cmd_id, label) in scenario_items {
+        let mut flags = MF_STRING
+            | if current_scenario == mode {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        if (supported_mask & mode.mask_bit()) == 0 {
+            flags |= MF_DISABLED | MF_GRAYED;
+        }
+        let _ = AppendMenuW(hmenu, flags, cmd_id, label);
+    }
+
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
     // 3. Khóa nhiệt độ CPU mục tiêu (2-Phase Hysteresis Thermal Clamping)
     let (gov_enabled, gov_target, is_capped, cap_mhz) = state.get_governor_info();
     let gov_check = if gov_enabled {
@@ -956,6 +1067,22 @@ unsafe fn show_tray_menu(
         IDM_PROFILE_SILENT => {
             state.set_profile(FanProfile::Silent);
             let _ = cmd_sender.send(TrayCommand::SetProfile(FanProfile::Silent));
+        }
+        IDM_SCENARIO_QUIET => {
+            state.set_scenario_mode(ScenarioMode::Quiet);
+            let _ = cmd_sender.send(TrayCommand::SetScenarioMode(ScenarioMode::Quiet));
+        }
+        IDM_SCENARIO_BALANCED => {
+            state.set_scenario_mode(ScenarioMode::Balanced);
+            let _ = cmd_sender.send(TrayCommand::SetScenarioMode(ScenarioMode::Balanced));
+        }
+        IDM_SCENARIO_PERFORMANCE => {
+            state.set_scenario_mode(ScenarioMode::Performance);
+            let _ = cmd_sender.send(TrayCommand::SetScenarioMode(ScenarioMode::Performance));
+        }
+        IDM_SCENARIO_TURBO => {
+            state.set_scenario_mode(ScenarioMode::Turbo);
+            let _ = cmd_sender.send(TrayCommand::SetScenarioMode(ScenarioMode::Turbo));
         }
         IDM_TOGGLE_GOVERNOR => {
             let _ = state.toggle_governor();
@@ -1114,16 +1241,16 @@ mod tests {
         assert_eq!(state.get_status_rpm(), (60, 50, 65, 55, 2600, 2300));
         assert_eq!(state.get_metrics(), (450, 210, 4100, 2300));
 
-        // Kiểm tra format_tooltip: "CPU: XX°C XX.XW X.XXGHz | GPU: XX°C XX.XW X.XXGHz"
+        // Kiểm tra format_tooltip: "[Mode] CPU: XX°C XX.XW X.XXGHz | GPU: XX°C XX.XW X.XXGHz"
         let tooltip = state.format_tooltip();
-        assert_eq!(tooltip, "CPU: 60°C 45.0W 4.10GHz | GPU: 65°C 21.0W 2.30GHz");
+        assert_eq!(tooltip, "[Balanced] CPU: 60°C 45.0W 4.10GHz | GPU: 65°C 21.0W 2.30GHz");
 
         // Kiểm tra System Temp và format_tooltip có Sys
         assert_eq!(state.get_system_temp(), 0);
         state.update_system_temp(52);
         assert_eq!(state.get_system_temp(), 52);
         let tooltip_with_sys = state.format_tooltip();
-        assert_eq!(tooltip_with_sys, "CPU: 60°C 45.0W 4.10GHz | GPU: 65°C 21.0W 2.30GHz | Sys: 52°C");
+        assert_eq!(tooltip_with_sys, "[Balanced] CPU: 60°C 45.0W 4.10GHz | GPU: 65°C 21.0W 2.30GHz | Sys: 52°C");
     }
 
     #[test]
@@ -1179,12 +1306,58 @@ mod tests {
             IDM_SHOW_TEMP_CHART,
             IDM_OPEN_LOG_DIR,
             IDM_EXPORT_CSV_1H,
+            IDM_SCENARIO_QUIET,
+            IDM_SCENARIO_BALANCED,
+            IDM_SCENARIO_PERFORMANCE,
+            IDM_SCENARIO_TURBO,
         ];
         let unique: std::collections::HashSet<usize> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len(), "All IDM_* command IDs must be unique");
         assert!(ids.iter().all(|&id| id > 0 && id <= u16::MAX as usize));
         assert_eq!(IDM_OPEN_LOG_DIR, 1051);
         assert_eq!(IDM_EXPORT_CSV_1H, 1052);
+    }
+
+    #[test]
+    fn test_tray_state_scenario_notice_and_tooltip_limit() {
+        let state = TrayState::new();
+        assert_eq!(state.get_scenario_mode(), ScenarioMode::Balanced);
+        assert_eq!(state.get_supported_scenario_mask(), ScenarioMode::ALL_MASK);
+        assert_eq!(state.get_active_scenario_notice(), None);
+
+        state.set_scenario_mode(ScenarioMode::Performance);
+        assert_eq!(state.get_scenario_mode(), ScenarioMode::Performance);
+        state.set_supported_scenario_mask(ScenarioMode::Quiet.mask_bit() | ScenarioMode::Balanced.mask_bit());
+        assert_eq!(
+            state.get_supported_scenario_mask(),
+            ScenarioMode::Quiet.mask_bit() | ScenarioMode::Balanced.mask_bit()
+        );
+
+        state.set_scenario_notice(Some("BIOS giữ Balanced (cần cắm sạc AC)".to_string()));
+        assert_eq!(
+            state.get_active_scenario_notice().as_deref(),
+            Some("BIOS giữ Balanced (cần cắm sạc AC)")
+        );
+        if let Ok(mut guard) = state.scenario_notice.lock() {
+            if let Some(expired) = Instant::now().checked_sub(Duration::from_secs(7)) {
+                *guard = Some(("Expired notice".to_string(), expired));
+            }
+        }
+        if Instant::now().checked_sub(Duration::from_secs(7)).is_some() {
+            assert_eq!(state.get_active_scenario_notice(), None);
+        }
+
+        state.set_scenario_notice(Some("Temp notice".to_string()));
+        state.set_scenario_notice(None);
+        assert_eq!(state.get_active_scenario_notice(), None);
+
+        // Tooltip luôn được cắt an toàn <= 127 ký tự cho NOTIFYICONDATAW.szTip
+        state.update_full_status(999_999, 100, 999_999, 100, 9999, 9999, 65535, 65535, 65535, 65535);
+        state.update_system_temp(999_999);
+        let tip = state.format_tooltip();
+        assert!(tip.starts_with("[Performance] "));
+        assert!(tip.chars().count() <= 127);
+        assert!(tip.encode_utf16().count() <= 127);
     }
 
     #[test]

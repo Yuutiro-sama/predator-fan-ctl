@@ -33,6 +33,7 @@ extern "system" {
     fn MulDiv(n_number: i32, n_numerator: i32, n_denominator: i32) -> i32;
 }
 
+use crate::fan_backend::ScenarioMode;
 use crate::telemetry::TelemetryHistory;
 use crate::tray::{FanProfile, TrayCommand, TrayState};
 
@@ -116,6 +117,10 @@ impl AppTheme {
 /// Định danh các nút tương tác trên Dashboard
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonId {
+    ModeQuiet,
+    ModeBalanced,
+    ModePerformance,
+    ModeTurbo,
     ProfileCurve,
     ProfileTurbo,
     ProfileSilent,
@@ -145,6 +150,8 @@ pub struct TactileButton {
     pub is_active: bool,
     pub is_danger: bool,
     pub is_warning: bool,
+    pub active_color: Option<COLORREF>,
+    pub is_disabled: bool,
 }
 
 /// Bản chụp trạng thái tức thời không khóa (Zero-Contention Snapshot)
@@ -162,6 +169,8 @@ pub struct DashboardSnapshot {
     pub gpu_mhz: u16,
     pub system_temp: u32,
     pub active_profile: FanProfile,
+    pub scenario_mode: ScenarioMode,
+    pub supported_scenario_mask: u8,
     pub governor_enabled: bool,
     pub governor_target_temp: u32,
     pub governor_epp: u32,
@@ -185,6 +194,8 @@ impl Default for DashboardSnapshot {
             gpu_mhz: 0,
             system_temp: 0,
             active_profile: FanProfile::ActiveCurve,
+            scenario_mode: ScenarioMode::Balanced,
+            supported_scenario_mask: ScenarioMode::ALL_MASK,
             governor_enabled: true,
             governor_target_temp: 80,
             governor_epp: 25,
@@ -201,6 +212,8 @@ impl DashboardSnapshot {
         let (cpu_power_dw, gpu_power_dw, cpu_mhz, gpu_mhz) = state.get_metrics();
         let (governor_enabled, governor_target_temp, governor_is_capped, governor_cap_mhz) = state.get_governor_info();
         let active_profile = state.get_profile();
+        let scenario_mode = state.get_scenario_mode();
+        let supported_scenario_mask = state.get_supported_scenario_mask();
         let system_temp = state.system_temp.load(Ordering::Relaxed);
 
         Self {
@@ -216,6 +229,8 @@ impl DashboardSnapshot {
             gpu_mhz,
             system_temp,
             active_profile,
+            scenario_mode,
+            supported_scenario_mask,
             governor_enabled,
             governor_target_temp,
             governor_epp: if governor_is_capped { 65 } else { 25 },
@@ -244,10 +259,10 @@ pub fn rect_contains(rect: &RECT, pt: POINT) -> bool {
     pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
 }
 
-/// Tìm kiếm ButtonId tương ứng với vị trí con trỏ chuột
+/// Tìm kiếm ButtonId tương ứng với vị trí con trỏ chuột (bỏ qua nút đang bị khóa)
 pub fn find_button_at(buttons: &[TactileButton], pt: POINT) -> Option<ButtonId> {
     for btn in buttons {
-        if rect_contains(&btn.rect, pt) {
+        if !btn.is_disabled && rect_contains(&btn.rect, pt) {
             return Some(btn.id);
         }
     }
@@ -260,6 +275,7 @@ pub struct DashboardLayout {
     pub card_cpu_rect: RECT,
     pub card_gpu_rect: RECT,
     pub strip_system_rect: RECT,
+    pub scenario_label_rect: RECT,
     pub epp_panel_rect: RECT,
     pub buttons: Vec<TactileButton>,
 }
@@ -274,7 +290,7 @@ pub fn compute_dashboard_layout(
     pressed: Option<ButtonId>,
 ) -> DashboardLayout {
     let w = width.max(480);
-    let h = height.max(440);
+    let h = height.max(490);
 
     let get_state = |id: ButtonId| -> ButtonState {
         if pressed == Some(id) {
@@ -297,8 +313,9 @@ pub fn compute_dashboard_layout(
     // Phân bổ chiều dọc linh hoạt (Proportional Vertical Flex Layout - Không để lại khoảng trống đen)
     let content_top = 48;
     let content_bottom = h - 16;
-    let available_content = (content_bottom - content_top).max(370);
+    let available_content = (content_bottom - content_top).max(426);
 
+    let scenario_h = ((available_content * 8) / 100).clamp(34, 40);
     let prof_h = ((available_content * 9) / 100).clamp(38, 44);
     let epp_h = prof_h;
     let tool_row_h = prof_h;
@@ -307,11 +324,11 @@ pub fn compute_dashboard_layout(
     let base_gap = ((available_content * 28) / 1000).clamp(10, 20);
     let tool_gap = (base_gap * 3 / 4).max(8);
 
-    let total_fixed_lower = strip_h + prof_h + epp_h + (tool_row_h * 2) + (base_gap * 4) + tool_gap;
+    let total_fixed_lower = strip_h + scenario_h + prof_h + epp_h + (tool_row_h * 2) + (base_gap * 5) + tool_gap;
     let card_h = (available_content - total_fixed_lower).max(140);
     let card_bottom = content_top + card_h;
 
-    // Dải SYSTEM / MAINBOARD Telemetry Strip nằm giữa 2 card và hàng profile buttons
+    // Dải SYSTEM / MAINBOARD Telemetry Strip nằm dưới 2 card
     let strip_y_top = card_bottom + base_gap;
     let strip_y_bottom = strip_y_top + strip_h;
     let strip_system_rect = RECT {
@@ -321,7 +338,11 @@ pub fn compute_dashboard_layout(
         bottom: strip_y_bottom,
     };
 
-    let prof_y_top = strip_y_bottom + base_gap;
+    // Hàng Scenario Mode nằm ngay dưới Telemetry Strip
+    let scenario_y_top = strip_y_bottom + base_gap;
+    let scenario_y_bottom = scenario_y_top + scenario_h;
+
+    let prof_y_top = scenario_y_bottom + base_gap;
     let prof_y_bottom = prof_y_top + prof_h;
 
     let epp_y_top = prof_y_bottom + base_gap;
@@ -348,6 +369,25 @@ pub fn compute_dashboard_layout(
         right: w - 16,
         bottom: card_bottom,
     };
+
+    // --- Scenario Mode Row ---
+    let scenario_label_rect = RECT {
+        left: 16,
+        top: scenario_y_top,
+        right: 16 + 46,
+        bottom: scenario_y_bottom,
+    };
+    let mode_area_left = scenario_label_rect.right + 6;
+    let mode_area_right = w - 16;
+    let mode_gap = 6;
+    let mode_btn_w = (mode_area_right - mode_area_left - (mode_gap * 3)) / 4;
+
+    let mode_specs = [
+        (ButtonId::ModeQuiet, ScenarioMode::Quiet, "Quiet", rgb(46, 158, 107)),
+        (ButtonId::ModeBalanced, ScenarioMode::Balanced, "Balanced", rgb(47, 128, 237)),
+        (ButtonId::ModePerformance, ScenarioMode::Performance, "Performance", rgb(230, 126, 34)),
+        (ButtonId::ModeTurbo, ScenarioMode::Turbo, "Turbo", rgb(229, 57, 53)),
+    ];
 
     // --- Profiles Buttons ---
     let prof_gap = 8;
@@ -412,7 +452,34 @@ pub fn compute_dashboard_layout(
     let col2_left = half_w + (grid_gap / 2);
     let col2_right = w - 16;
 
-    let mut buttons = Vec::with_capacity(9);
+    let mut buttons = Vec::with_capacity(13);
+
+    for (idx, (id, mode, label, accent)) in mode_specs.iter().enumerate() {
+        let left = mode_area_left + (idx as i32) * (mode_btn_w + mode_gap);
+        let right = if idx == 3 {
+            mode_area_right
+        } else {
+            left + mode_btn_w
+        };
+        let is_disabled = (snapshot.supported_scenario_mask & mode.mask_bit()) == 0;
+        let is_active = snapshot.scenario_mode == *mode;
+        buttons.push(TactileButton {
+            id: *id,
+            rect: RECT {
+                left,
+                top: scenario_y_top,
+                right,
+                bottom: scenario_y_bottom,
+            },
+            label: (*label).to_string(),
+            state: if is_disabled { ButtonState::Normal } else { get_state(*id) },
+            is_active,
+            is_danger: false,
+            is_warning: false,
+            active_color: if is_active { Some(*accent) } else { None },
+            is_disabled,
+        });
+    }
 
     buttons.push(TactileButton {
         id: ButtonId::ToggleTheme,
@@ -422,6 +489,8 @@ pub fn compute_dashboard_layout(
         is_active: false,
         is_danger: false,
         is_warning: false,
+        active_color: None,
+        is_disabled: false,
     });
 
     buttons.push(TactileButton {
@@ -432,6 +501,8 @@ pub fn compute_dashboard_layout(
         is_active: snapshot.active_profile == FanProfile::ActiveCurve,
         is_danger: false,
         is_warning: false,
+        active_color: None,
+        is_disabled: false,
     });
 
     buttons.push(TactileButton {
@@ -442,6 +513,8 @@ pub fn compute_dashboard_layout(
         is_active: snapshot.active_profile == FanProfile::Turbo,
         is_danger: false,
         is_warning: false,
+        active_color: None,
+        is_disabled: false,
     });
 
     buttons.push(TactileButton {
@@ -452,6 +525,8 @@ pub fn compute_dashboard_layout(
         is_active: snapshot.active_profile == FanProfile::Silent,
         is_danger: false,
         is_warning: false,
+        active_color: None,
+        is_disabled: false,
     });
 
     buttons.push(TactileButton {
@@ -462,6 +537,8 @@ pub fn compute_dashboard_layout(
         is_active: snapshot.governor_enabled,
         is_danger: false,
         is_warning: epp_is_warning,
+        active_color: None,
+        is_disabled: false,
     });
 
     buttons.push(TactileButton {
@@ -477,6 +554,8 @@ pub fn compute_dashboard_layout(
         is_active: false,
         is_danger: false,
         is_warning: false,
+        active_color: None,
+        is_disabled: false,
     });
 
     buttons.push(TactileButton {
@@ -492,6 +571,8 @@ pub fn compute_dashboard_layout(
         is_active: false,
         is_danger: false,
         is_warning: false,
+        active_color: None,
+        is_disabled: false,
     });
 
     buttons.push(TactileButton {
@@ -507,6 +588,8 @@ pub fn compute_dashboard_layout(
         is_active: false,
         is_danger: false,
         is_warning: false,
+        active_color: None,
+        is_disabled: false,
     });
 
     buttons.push(TactileButton {
@@ -522,12 +605,15 @@ pub fn compute_dashboard_layout(
         is_active: false,
         is_danger: true,
         is_warning: false,
+        active_color: None,
+        is_disabled: false,
     });
 
     DashboardLayout {
         card_cpu_rect,
         card_gpu_rect,
         strip_system_rect,
+        scenario_label_rect,
         epp_panel_rect,
         buttons,
     }
@@ -599,11 +685,11 @@ fn run_dashboard_window(
 
         let _ = RegisterClassW(&wnd_class);
 
-        // Kích thước chuẩn cơ sở: 600 x 548 px, nhân theo tỉ lệ DPI thực tế (tăng 48px cho Telemetry Strip)
+        // Kích thước chuẩn cơ sở: 600 x 600 px, nhân theo tỉ lệ DPI thực tế
         let sys_dpi = GetDpiForSystem();
         let dpi = if sys_dpi == 0 { 96 } else { sys_dpi as i32 };
         let width = MulDiv(600, dpi, 96);
-        let height = MulDiv(548, dpi, 96);
+        let height = MulDiv(600, dpi, 96);
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
         let pos_x = (screen_w - width) / 2;
@@ -1155,6 +1241,16 @@ unsafe fn draw_tactile_toggle_switch(
     let _ = SelectObject(hdc, old_font);
 }
 
+/// Pha trộn hai màu COLORREF theo tỷ lệ `alpha_num / alpha_den` (0..1) của `fg` lên `bg`.
+#[inline]
+const fn blend_color(bg: COLORREF, fg: COLORREF, alpha_num: u32, alpha_den: u32) -> COLORREF {
+    let inv = alpha_den.saturating_sub(alpha_num);
+    let r = (((bg.0 & 0xFF) * inv) + ((fg.0 & 0xFF) * alpha_num)) / alpha_den;
+    let g = ((((bg.0 >> 8) & 0xFF) * inv) + (((fg.0 >> 8) & 0xFF) * alpha_num)) / alpha_den;
+    let b = ((((bg.0 >> 16) & 0xFF) * inv) + (((fg.0 >> 16) & 0xFF) * alpha_num)) / alpha_den;
+    rgb(r as u8, g as u8, b as u8)
+}
+
 /// Vẽ một nút bấm xúc giác với hiệu ứng nảy/lún và bo góc 10px
 unsafe fn draw_tactile_button(
     hdc: HDC,
@@ -1169,9 +1265,10 @@ unsafe fn draw_tactile_button(
     }
 
     let mut draw_rect = btn.rect;
+    let is_dark = (palette.bg.0 & 0xFF) < 128;
 
     // Hiệu ứng lún xúc giác (Tactile Sink): dịch chuyển phải +1px, xuống dưới +2px
-    if btn.state == ButtonState::Pressed {
+    if !btn.is_disabled && btn.state == ButtonState::Pressed {
         draw_rect.left += 1;
         draw_rect.right += 1;
         draw_rect.top += 2;
@@ -1179,7 +1276,9 @@ unsafe fn draw_tactile_button(
     }
 
     // Xác định màu sắc nền và viền theo trạng thái
-    let (bg_color, border_color, border_width) = if btn.is_danger {
+    let (bg_color, border_color, border_width) = if btn.is_disabled {
+        (blend_color(palette.bg, palette.btn_norm, 1, 2), palette.border, 1)
+    } else if btn.is_danger {
         match btn.state {
             ButtonState::Pressed => (palette.btn_pressed, palette.danger, 2),
             ButtonState::Hovered => (palette.btn_hover, palette.danger, 2),
@@ -1192,10 +1291,23 @@ unsafe fn draw_tactile_button(
             ButtonState::Normal => (palette.active_bg, rgb(245, 158, 11), 2),
         }
     } else if btn.is_active {
-        match btn.state {
-            ButtonState::Pressed => (palette.btn_pressed, palette.cpu, 2),
-            ButtonState::Hovered => (palette.active_bg, palette.cpu, 2),
-            ButtonState::Normal => (palette.active_bg, palette.cpu, 2),
+        if let Some(accent) = btn.active_color {
+            let active_fill = if is_dark {
+                blend_color(palette.card, accent, 25, 100)
+            } else {
+                blend_color(palette.card, accent, 18, 100)
+            };
+            match btn.state {
+                ButtonState::Pressed => (palette.btn_pressed, accent, 2),
+                ButtonState::Hovered => (blend_color(active_fill, accent, 12, 100), accent, 2),
+                ButtonState::Normal => (active_fill, accent, 2),
+            }
+        } else {
+            match btn.state {
+                ButtonState::Pressed => (palette.btn_pressed, palette.cpu, 2),
+                ButtonState::Hovered => (palette.active_bg, palette.cpu, 2),
+                ButtonState::Normal => (palette.active_bg, palette.cpu, 2),
+            }
         }
     } else {
         match btn.state {
@@ -1227,12 +1339,26 @@ unsafe fn draw_tactile_button(
     let _ = DeleteObject(pen);
 
     // Vẽ nhãn chữ giữa nút
-    let text_color = if btn.is_danger && (btn.state == ButtonState::Hovered || btn.state == ButtonState::Pressed) {
+    let text_color = if btn.is_disabled {
+        if is_dark {
+            rgb(100, 108, 120)
+        } else {
+            rgb(160, 168, 176)
+        }
+    } else if btn.is_danger && (btn.state == ButtonState::Hovered || btn.state == ButtonState::Pressed) {
         palette.danger
     } else if btn.is_warning {
         rgb(255, 179, 71)
     } else if btn.is_active {
-        palette.cpu
+        if let Some(accent) = btn.active_color {
+            if is_dark {
+                blend_color(accent, rgb(255, 255, 255), 30, 100)
+            } else {
+                blend_color(accent, rgb(15, 15, 15), 20, 100)
+            }
+        } else {
+            palette.cpu
+        }
     } else {
         palette.text
     };
@@ -1240,7 +1366,7 @@ unsafe fn draw_tactile_button(
     SetTextColor(hdc, text_color);
     SetBkMode(hdc, TRANSPARENT);
 
-    let chosen_font = if btn.is_active || btn.is_danger || btn.id == ButtonId::ToggleEpp {
+    let chosen_font = if (!btn.is_disabled && btn.is_active) || btn.is_danger || btn.id == ButtonId::ToggleEpp {
         font_bold
     } else {
         font_normal
@@ -1291,6 +1417,7 @@ unsafe fn paint_dashboard(
     let font_sub_metric = create_dpi_font_tenth(hwnd, 105, FW_SEMIBOLD.0 as i32); // 10.5pt Semi-Bold
     let font_btn_normal = create_dpi_font_tenth(hwnd, 115, FW_SEMIBOLD.0 as i32); // 11.5pt Semi-Bold
     let font_btn_bold = create_dpi_font_tenth(hwnd, 115, FW_BOLD.0 as i32); // 11.5pt Bold
+    let font_notice = create_dpi_font_tenth(hwnd, 85, FW_SEMIBOLD.0 as i32); // 8.5pt Semi-Bold
 
     // 2. Header Bar (Y: 10..40): Tiêu đề và thông báo hot-reload với clipping an toàn
     let mut title_right = width - 155;
@@ -1367,6 +1494,16 @@ unsafe fn paint_dashboard(
         &palette,
         font_card_header,
         font_btn_bold,
+    );
+
+    // 3c. Nhãn "MODE" cho hàng Scenario Mode
+    let _ = SelectObject(hdc, font_card_header);
+    draw_text_clipped(
+        hdc,
+        layout.scenario_label_rect,
+        "MODE",
+        palette.text_sec,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
     // 4. Panel Khóa nhiệt độ CPU (Smooth EPP) từ Layout động
@@ -1457,6 +1594,29 @@ unsafe fn paint_dashboard(
         }
     }
 
+    // 5b. Hiển thị cảnh báo / trạng thái Scenario Mode tại lề dưới nếu có
+    if let Some(notice) = state.state.get_active_scenario_notice() {
+        let notice_rect = RECT {
+            left: 16,
+            top: height - 16,
+            right: (width - 16).max(16),
+            bottom: height,
+        };
+        let notice_color = if (palette.bg.0 & 0xFF) < 128 {
+            rgb(255, 179, 71)
+        } else {
+            rgb(180, 83, 9)
+        };
+        let _ = SelectObject(hdc, font_notice);
+        draw_text_clipped(
+            hdc,
+            notice_rect,
+            &notice,
+            notice_color,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+
     // 6. Dọn dẹp tài nguyên GDI triệt để (Zero GDI Leak)
     let _ = SelectObject(hdc, old_font);
     let _ = DeleteObject(font_title);
@@ -1465,6 +1625,7 @@ unsafe fn paint_dashboard(
     let _ = DeleteObject(font_sub_metric);
     let _ = DeleteObject(font_btn_normal);
     let _ = DeleteObject(font_btn_bold);
+    let _ = DeleteObject(font_notice);
 }
 
 /// Window Procedure xử lý toàn bộ sự kiện của Dashboard Window
@@ -1665,7 +1826,7 @@ unsafe extern "system" fn dashboard_wndproc(
                     win_dpi as i32
                 };
                 mmi.ptMinTrackSize.x = MulDiv(560, dpi, 96);
-                mmi.ptMinTrackSize.y = MulDiv(460, dpi, 96);
+                mmi.ptMinTrackSize.y = MulDiv(530, dpi, 96);
             }
             LRESULT(0)
         }
@@ -1719,6 +1880,22 @@ unsafe extern "system" fn dashboard_wndproc(
 /// Xử lý hành động khi người dùng nhấp nhả thành công một nút bấm
 unsafe fn handle_button_action(hwnd: HWND, id: ButtonId, state: &mut DashboardWindowState) {
     match id {
+        ButtonId::ModeQuiet
+        | ButtonId::ModeBalanced
+        | ButtonId::ModePerformance
+        | ButtonId::ModeTurbo => {
+            let mode = match id {
+                ButtonId::ModeQuiet => ScenarioMode::Quiet,
+                ButtonId::ModeBalanced => ScenarioMode::Balanced,
+                ButtonId::ModePerformance => ScenarioMode::Performance,
+                ButtonId::ModeTurbo => ScenarioMode::Turbo,
+                _ => unreachable!(),
+            };
+            if (state.state.get_supported_scenario_mask() & mode.mask_bit()) != 0 {
+                state.state.set_scenario_mode(mode);
+                let _ = state.cmd_sender.send(TrayCommand::SetScenarioMode(mode));
+            }
+        }
         ButtonId::ProfileCurve => {
             state.state.set_profile(FanProfile::ActiveCurve);
             let _ = state.cmd_sender.send(TrayCommand::SetProfile(FanProfile::ActiveCurve));
@@ -1818,6 +1995,8 @@ mod tests {
             gpu_mhz: 2200,
             system_temp: 54,
             active_profile: FanProfile::Turbo,
+            scenario_mode: ScenarioMode::Performance,
+            supported_scenario_mask: ScenarioMode::ALL_MASK,
             governor_enabled: true,
             governor_target_temp: 80,
             governor_epp: 96,
@@ -1828,14 +2007,14 @@ mod tests {
 
         let buttons = compute_button_layout(
             524,
-            411,
+            490,
             &snapshot,
             AppTheme::Dark,
             Some(ButtonId::ProfileTurbo),
             Some(ButtonId::ProfileTurbo),
         );
 
-        assert_eq!(buttons.len(), 9);
+        assert_eq!(buttons.len(), 13);
 
         // Nút Giao diện phải có chiều rộng 135px, neo ở w - 145, top: 10, bottom: 40
         let theme_btn = buttons.iter().find(|b| b.id == ButtonId::ToggleTheme).unwrap();
@@ -1844,6 +2023,14 @@ mod tests {
         assert_eq!(theme_btn.rect.right - theme_btn.rect.left, 135);
         assert_eq!(theme_btn.rect.top, 10);
         assert_eq!(theme_btn.rect.bottom, 40);
+        assert_eq!(theme_btn.active_color, None);
+        assert!(!theme_btn.is_disabled);
+
+        // Nút ModePerformance phải đang active với màu cam #E67E22
+        let perf_btn = buttons.iter().find(|b| b.id == ButtonId::ModePerformance).unwrap();
+        assert!(perf_btn.is_active);
+        assert_eq!(perf_btn.active_color, Some(rgb(230, 126, 34)));
+        assert!(!perf_btn.is_disabled);
 
         // Nút Turbo phải có state Pressed và is_active = true, chiều cao từ 38 đến 44 px
         let turbo_btn = buttons.iter().find(|b| b.id == ButtonId::ProfileTurbo).unwrap();
@@ -2008,6 +2195,8 @@ mod tests {
             gpu_mhz: 2300,
             system_temp: 54,
             active_profile: FanProfile::ActiveCurve,
+            scenario_mode: ScenarioMode::Balanced,
+            supported_scenario_mask: ScenarioMode::ALL_MASK,
             governor_enabled: true,
             governor_target_temp: 85,
             governor_epp: 96,
@@ -2016,8 +2205,8 @@ mod tests {
             reload_flash_ticks: 0,
         };
 
-        // Kiểm tra 4 kích thước: nhỏ nhất (480x440), cũ (540x480), chuẩn mới (600x548), và mở rộng lớn (1000x800)
-        let sizes = [(480, 440), (540, 480), (600, 548), (1000, 800)];
+        // Kiểm tra 4 kích thước: nhỏ nhất (480x490), trung bình (540x520), chuẩn mới (600x600), và mở rộng lớn (1000x800)
+        let sizes = [(480, 490), (540, 520), (600, 600), (1000, 800)];
 
         for &(w, h) in &sizes {
             let layout = compute_dashboard_layout(
@@ -2042,12 +2231,16 @@ mod tests {
             assert!(layout.card_cpu_rect.left >= 16);
             assert!(layout.card_gpu_rect.right <= w - 16);
 
-            // 2. Kiểm tra System Telemetry Strip nằm giữa 2 card và Profiles Buttons
+            // 2. Kiểm tra System Telemetry Strip nằm dưới 2 card và trên Scenario Mode row
             assert!(layout.strip_system_rect.left >= 16);
             assert!(layout.strip_system_rect.right <= w - 16);
             assert!(layout.strip_system_rect.top >= layout.card_cpu_rect.bottom);
+            let mode_quiet = layout.buttons.iter().find(|b| b.id == ButtonId::ModeQuiet).unwrap();
+            assert!(layout.strip_system_rect.bottom <= layout.scenario_label_rect.top);
+            assert!(layout.scenario_label_rect.right < mode_quiet.rect.left);
+
             let prof_btn = layout.buttons.iter().find(|b| b.id == ButtonId::ProfileCurve).unwrap();
-            assert!(layout.strip_system_rect.bottom <= prof_btn.rect.top);
+            assert!(mode_quiet.rect.bottom <= prof_btn.rect.top);
 
             // 3. Kiểm tra EPP Panel
             assert!(layout.epp_panel_rect.left >= 16);
@@ -2056,7 +2249,7 @@ mod tests {
             assert!(layout.epp_panel_rect.bottom <= h);
 
             // 4. Kiểm tra số lượng và tính hợp lệ của tất cả các nút
-            assert_eq!(layout.buttons.len(), 9);
+            assert_eq!(layout.buttons.len(), 13);
             for btn in &layout.buttons {
                 assert!(btn.rect.left < btn.rect.right, "Nút {:?} có width <= 0", btn.id);
                 assert!(btn.rect.top < btn.rect.bottom, "Nút {:?} có height <= 0", btn.id);
@@ -2067,6 +2260,108 @@ mod tests {
             // 5. Kiểm tra Flex Layout: hàng nút cuối (ExitApp) chạm đúng đáy h - 16, không có khoảng trống đen hổng
             let exit_btn = layout.buttons.iter().find(|b| b.id == ButtonId::ExitApp).unwrap();
             assert_eq!(exit_btn.rect.bottom, h - 16, "Hàng nút đáy phải chạm đúng h - 16");
+        }
+    }
+
+    #[test]
+    fn test_dashboard_layout_no_overlap_high_dpi() {
+        fn rects_overlap(a: &RECT, b: &RECT) -> bool {
+            a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+        }
+
+        let mut snapshot = DashboardSnapshot::default();
+        snapshot.scenario_mode = ScenarioMode::Quiet;
+        snapshot.supported_scenario_mask =
+            ScenarioMode::Quiet.mask_bit() | ScenarioMode::Balanced.mask_bit() | ScenarioMode::Performance.mask_bit();
+
+        for &dpi in &[96, 120, 144] {
+            let w = unsafe { MulDiv(600, dpi, 96) };
+            let h = unsafe { MulDiv(600, dpi, 96) };
+
+            let layout = compute_dashboard_layout(w, h, &snapshot, AppTheme::Dark, None, None);
+
+            let mode_ids = [
+                ButtonId::ModeQuiet,
+                ButtonId::ModeBalanced,
+                ButtonId::ModePerformance,
+                ButtonId::ModeTurbo,
+            ];
+            for id in mode_ids {
+                let btn = layout.buttons.iter().find(|b| b.id == id).unwrap();
+                assert!(btn.rect.right > btn.rect.left, "{:?} width <= 0 at {} DPI", id, dpi);
+                assert!(btn.rect.bottom > btn.rect.top, "{:?} height <= 0 at {} DPI", id, dpi);
+            }
+
+            // Kiểm tra disable & hit-testing của nút ModeTurbo bị tắt trong supported_scenario_mask
+            let turbo_btn = layout.buttons.iter().find(|b| b.id == ButtonId::ModeTurbo).unwrap();
+            assert!(turbo_btn.is_disabled);
+            let turbo_center = POINT {
+                x: (turbo_btn.rect.left + turbo_btn.rect.right) / 2,
+                y: (turbo_btn.rect.top + turbo_btn.rect.bottom) / 2,
+            };
+            assert_eq!(find_button_at(&layout.buttons, turbo_center), None);
+
+            let quiet_btn = layout.buttons.iter().find(|b| b.id == ButtonId::ModeQuiet).unwrap();
+            assert!(quiet_btn.is_active);
+            assert!(!quiet_btn.is_disabled);
+            assert_eq!(quiet_btn.active_color, Some(rgb(46, 158, 107)));
+
+            // Kiểm tra không nút nào đè lên nhau và tất cả nằm gọn trong Client Area
+            for (i, b1) in layout.buttons.iter().enumerate() {
+                assert!(b1.rect.left >= 0 && b1.rect.right <= w);
+                assert!(b1.rect.top >= 0 && b1.rect.bottom <= h);
+                for (j, b2) in layout.buttons.iter().enumerate() {
+                    if i < j {
+                        assert!(
+                            !rects_overlap(&b1.rect, &b2.rect),
+                            "Buttons {:?} and {:?} overlap at {} DPI",
+                            b1.id,
+                            b2.id,
+                            dpi
+                        );
+                    }
+                }
+            }
+
+            // Kiểm tra các panel/card chính không đè lên nhau và không đè lên các nút ngoài ToggleEpp
+            let regions = [
+                ("card_cpu_rect", layout.card_cpu_rect),
+                ("card_gpu_rect", layout.card_gpu_rect),
+                ("strip_system_rect", layout.strip_system_rect),
+                ("scenario_label_rect", layout.scenario_label_rect),
+                ("epp_panel_rect", layout.epp_panel_rect),
+            ];
+            for (name, r) in &regions {
+                assert!(r.left < r.right && r.top < r.bottom);
+                assert!(r.left >= 0 && r.right <= w && r.top >= 0 && r.bottom <= h, "{} out of bounds", name);
+            }
+            for (i, (n1, r1)) in regions.iter().enumerate() {
+                for (j, (n2, r2)) in regions.iter().enumerate() {
+                    if i < j {
+                        assert!(!rects_overlap(r1, r2), "{} and {} overlap at {} DPI", n1, n2, dpi);
+                    }
+                }
+                for btn in &layout.buttons {
+                    if *n1 == "epp_panel_rect" && btn.id == ButtonId::ToggleEpp {
+                        assert!(
+                            btn.rect.left >= r1.left
+                                && btn.rect.right <= r1.right
+                                && btn.rect.top >= r1.top
+                                && btn.rect.bottom <= r1.bottom,
+                            "ToggleEpp must remain inside epp_panel_rect at {} DPI",
+                            dpi
+                        );
+                    } else {
+                        assert!(
+                            !rects_overlap(r1, &btn.rect),
+                            "{} overlaps button {:?} at {} DPI",
+                            n1,
+                            btn.id,
+                            dpi
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2093,7 +2388,7 @@ mod tests {
                 class_name,
                 w!("Test Dashboard"),
                 WS_OVERLAPPEDWINDOW,
-                100, 100, 600, 548,
+                100, 100, 600, 600,
                 HWND::default(),
                 HMENU::default(),
                 hinstance,

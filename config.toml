@@ -1,5 +1,6 @@
 poll_interval_ms = 1000
 backend = "wmi" # "wmi" hoặc "ec"
+scenario_mode = "Balanced" # Chế độ hiệu năng hệ thống: "Quiet" (Im lặng) | "Balanced" | "Performance" | "Turbo"
 manage_predator_service = false # Để false để không can thiệp AASSvc, giữ nguyên đèn Tím (Performance) / Tím thẫm (Turbo) và công suất GPU 140W
 service_name = "PredatorSenseService"
 
