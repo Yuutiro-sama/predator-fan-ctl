@@ -8,6 +8,9 @@ dist/*.exe
 
 # Logs and runtime traces
 *.log
+logs/
+telemetry_*.csv
+snapshot_*.csv
 
 # Operating system files
 .DS_Store

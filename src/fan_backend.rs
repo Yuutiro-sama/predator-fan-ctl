@@ -77,16 +77,89 @@ pub trait FanController: Send {
 // 1. BACKEND ACER WMI ACPI (root\WMI -> AcerGamingFunction)
 // ============================================================================
 
-/// Hàm ghi log debug ra file để kiểm chứng trạng thái phần cứng thời gian thực
-pub fn append_debug_log(msg: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("fan_ctl_debug.log")
+/// Kích thước tối đa của `fan_ctl_debug.log` trước khi rotate sang `.old` (1 MB).
+const DEBUG_LOG_MAX_BYTES: u64 = 1_048_576;
+const DEBUG_LOG_FILE_NAME: &str = "fan_ctl_debug.log";
+
+/// Kiểm tra cờ log chi tiết `PREDATOR_FAN_DEBUG=1` (cache một lần bằng `OnceLock`).
+#[inline]
+fn is_verbose_debug_enabled() -> bool {
+    static VERBOSE_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VERBOSE_DEBUG.get_or_init(|| {
+        std::env::var("PREDATOR_FAN_DEBUG")
+            .map(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true")
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Xác định đường dẫn tuyệt đối an toàn cho `fan_ctl_debug.log`.
+///
+/// Luôn ưu tiên `crate::logger::current_log_dir().join("fan_ctl_debug.log")`,
+/// đảm bảo thư mục cha tồn tại và fallback về `<exe_dir>\logs\fan_ctl_debug.log`
+/// (hoặc `%TEMP%\PredatorFanCtl\logs\fan_ctl_debug.log`) để tuyệt đối không ghi
+/// vào CWD như `C:\Windows\System32` khi chạy qua Scheduled Task.
+pub fn resolve_debug_log_path() -> std::path::PathBuf {
+    let primary_dir = crate::logger::current_log_dir();
+    if primary_dir.is_absolute() && std::fs::create_dir_all(&primary_dir).is_ok() {
+        return primary_dir.join(DEBUG_LOG_FILE_NAME);
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let fallback_dir = exe_dir.join("logs");
+            if std::fs::create_dir_all(&fallback_dir).is_ok() {
+                return fallback_dir.join(DEBUG_LOG_FILE_NAME);
+            }
+        }
+    }
+
+    let temp_dir = std::env::temp_dir().join("PredatorFanCtl").join("logs");
+    let _ = std::fs::create_dir_all(&temp_dir);
+    temp_dir.join(DEBUG_LOG_FILE_NAME)
+}
+
+/// Ghi một dòng log vào `path` theo cơ chế Open-Append-Close (`share_mode(0x7)`),
+/// tự động xoay vòng sang `.old` nếu kích thước hiện tại >= `max_bytes`.
+fn append_debug_log_to_path(path: &std::path::Path, msg: &str, max_bytes: u64) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= max_bytes {
+            let old_name = format!(
+                "{}.old",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(DEBUG_LOG_FILE_NAME)
+            );
+            let old_path = path.with_file_name(old_name);
+            let _ = std::fs::remove_file(&old_path);
+            let _ = std::fs::rename(path, &old_path);
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(windows)]
     {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0x7);
+    }
+
+    if let Ok(mut f) = opts.open(path) {
         use std::io::Write;
         let _ = writeln!(f, "[{}] {}", chrono_or_epoch(), msg);
     }
+}
+
+/// Hàm ghi log debug ra file để kiểm chứng trạng thái phần cứng thời gian thực
+pub fn append_debug_log(msg: &str) {
+    let path = resolve_debug_log_path();
+    append_debug_log_to_path(&path, msg, DEBUG_LOG_MAX_BYTES);
 }
 
 fn chrono_or_epoch() -> u64 {
@@ -348,22 +421,28 @@ impl AcerWmiBackend {
         );
 
         let mut gm_output_u32 = 0u32;
-        let mut out_val_str = String::from("none");
+        let mut out_var_opt: Option<VARIANT> = None;
         if let Some(ref out) = out_params {
             let mut out_var = VARIANT::default();
             if out.Get(&BSTR::from("gmOutput"), 0, &mut out_var, None, None).is_ok() {
-                out_val_str = format!("{:?}", out_var);
                 let s = out_var.to_string();
                 if let Ok(v) = s.parse::<u32>() {
                     gm_output_u32 = v;
                 }
+                out_var_opt = Some(out_var);
             }
         }
         let is_ok = res.is_ok() && gm_output_u32 == 0;
-        append_debug_log(&format!(
-            "[WMI CALL] {} on '{}' (input 0x{:X}) -> res: {:?}, output: {} (ok: {})",
-            method_name, self.instance_relpath, input_val, res, out_val_str, is_ok
-        ));
+        if !is_ok || is_verbose_debug_enabled() {
+            let out_val_str = out_var_opt
+                .as_ref()
+                .map(|v| format!("{:?}", v))
+                .unwrap_or_else(|| String::from("none"));
+            append_debug_log(&format!(
+                "[WMI CALL] {} on '{}' (input 0x{:X}) -> res: {:?}, output: {} (ok: {})",
+                method_name, self.instance_relpath, input_val, res, out_val_str, is_ok
+            ));
+        }
 
         is_ok
     }
@@ -829,14 +908,53 @@ pub struct DirectEcBackend {
 unsafe impl Send for DirectEcBackend {}
 unsafe impl Sync for DirectEcBackend {}
 
+/// Xây dựng danh sách đường dẫn ứng viên theo thứ tự ưu tiên:
+/// 1. DLL nằm cùng thư mục với file `.exe` hiện tại (`<exe_dir>\<dll>`).
+/// 2. Tên DLL mặc định theo Windows DLL search path.
+/// 3. Đường dẫn tuyệt đối bổ sung (ví dụ `C:\Windows\System32\inpoutx64.dll`).
+fn build_dll_search_list(
+    exe_dir: Option<&std::path::Path>,
+    file_names: &[&str],
+    extra_full_paths: &[&str],
+) -> Vec<std::path::PathBuf> {
+    let mut candidates = Vec::with_capacity(file_names.len() * 2 + extra_full_paths.len());
+    if let Some(dir) = exe_dir {
+        for name in file_names {
+            candidates.push(dir.join(name));
+        }
+    }
+    for name in file_names {
+        candidates.push(std::path::PathBuf::from(name));
+    }
+    for full in extra_full_paths {
+        candidates.push(std::path::PathBuf::from(full));
+    }
+    candidates
+}
+
+#[inline]
+fn to_wide_null_terminated(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide
+}
+
 impl DirectEcBackend {
     /// Khởi tạo Direct EC Backend bằng cách nạp động `inpoutx64.dll` hoặc `WinRing0x64.dll`.
     pub fn new(regs: EcRegisterMap) -> Option<Self> {
+        let exe_path = std::env::current_exe().ok();
+        let exe_dir = exe_path.as_deref().and_then(|p| p.parent());
+
         unsafe {
-            // 1. Thử nạp inpoutx64.dll
-            let inpout_names = ["inpoutx64.dll\0", "C:\\Windows\\System32\\inpoutx64.dll\0"];
-            for name in inpout_names {
-                let name_wide: Vec<u16> = name.encode_utf16().collect();
+            // 1. Thử nạp inpoutx64.dll (ưu tiên nằm cùng thư mục .exe trước)
+            let inpout_candidates = build_dll_search_list(
+                exe_dir,
+                &["inpoutx64.dll"],
+                &["C:\\Windows\\System32\\inpoutx64.dll"],
+            );
+            for path in inpout_candidates {
+                let name_wide = to_wide_null_terminated(&path);
                 if let Ok(module) = LoadLibraryW(PCWSTR(name_wide.as_ptr())) {
                     let out_sym = GetProcAddress(module, PCSTR(b"Out32\0".as_ptr()));
                     let inp_sym = GetProcAddress(module, PCSTR(b"Inp32\0".as_ptr()));
@@ -854,10 +972,14 @@ impl DirectEcBackend {
                 }
             }
 
-            // 2. Thử nạp WinRing0x64.dll
-            let winring_names = ["WinRing0x64.dll\0", "WinRing0.dll\0"];
-            for name in winring_names {
-                let name_wide: Vec<u16> = name.encode_utf16().collect();
+            // 2. Thử nạp WinRing0x64.dll (ưu tiên nằm cùng thư mục .exe trước)
+            let winring_candidates = build_dll_search_list(
+                exe_dir,
+                &["WinRing0x64.dll", "WinRing0.dll"],
+                &[],
+            );
+            for path in winring_candidates {
+                let name_wide = to_wide_null_terminated(&path);
                 if let Ok(module) = LoadLibraryW(PCWSTR(name_wide.as_ptr())) {
                     let init_sym = GetProcAddress(module, PCSTR(b"InitializeOls\0".as_ptr()));
                     let deinit_sym = GetProcAddress(module, PCSTR(b"DeinitializeOls\0".as_ptr()));
@@ -1072,5 +1194,71 @@ mod tests {
         assert!(!(15..=115).contains(&120u32));
         assert!((15..=115).contains(&15u32));
         assert!((15..=115).contains(&115u32));
+    }
+
+    #[test]
+    fn test_debug_log_path_is_absolute_and_named() {
+        let path = resolve_debug_log_path();
+        assert!(path.is_absolute(), "Debug log path must be absolute: {:?}", path);
+        assert_ne!(path, std::path::Path::new(DEBUG_LOG_FILE_NAME));
+        assert_eq!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some(DEBUG_LOG_FILE_NAME)
+        );
+        assert!(
+            path.parent().is_some_and(|p| p.exists()),
+            "Debug log parent directory should exist: {:?}",
+            path
+        );
+    }
+
+    #[test]
+    fn test_debug_log_rotation_creates_old_file() {
+        let test_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test_fan_backend_rot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).expect("create test dir");
+
+        let log_path = test_dir.join(DEBUG_LOG_FILE_NAME);
+        let old_path = test_dir.join("fan_ctl_debug.log.old");
+
+        // Ghi dòng đầu tiên vượt ngưỡng 64 bytes để lần ghi kế tiếp kích hoạt xoay vòng
+        let first_msg = "FIRST_LINE_EXCEEDING_ROTATE_LIMIT_0123456789_ABCDEFGHIJKLMNOP";
+        append_debug_log_to_path(&log_path, first_msg, 64);
+        assert!(log_path.exists());
+        assert!(!old_path.exists());
+        assert!(std::fs::metadata(&log_path).unwrap().len() >= 64);
+
+        // Lần ghi thứ hai phải xoay file cũ sang .old và tạo file mới
+        append_debug_log_to_path(&log_path, "SECOND_LINE", 64);
+        assert!(old_path.exists(), "Rotated .old file must exist");
+        assert!(log_path.exists(), "New active debug log file must exist");
+
+        let old_content = std::fs::read_to_string(&old_path).expect("read .old");
+        let new_content = std::fs::read_to_string(&log_path).expect("read active");
+        assert!(old_content.contains(first_msg));
+        assert!(new_content.contains("SECOND_LINE"));
+        assert!(!new_content.contains(first_msg));
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_dll_search_order_prioritizes_exe_dir() {
+        let exe_dir = std::path::Path::new(r"C:\Program Files\PredatorFanCtl");
+        let list = build_dll_search_list(
+            Some(exe_dir),
+            &["inpoutx64.dll"],
+            &["C:\\Windows\\System32\\inpoutx64.dll"],
+        );
+        assert_eq!(
+            list,
+            vec![
+                exe_dir.join("inpoutx64.dll"),
+                std::path::PathBuf::from("inpoutx64.dll"),
+                std::path::PathBuf::from("C:\\Windows\\System32\\inpoutx64.dll"),
+            ]
+        );
     }
 }

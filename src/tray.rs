@@ -62,6 +62,8 @@ pub const IDM_CUSTOMIZE_CURVE: usize = 1006;
 pub const IDM_OPEN_CONFIG_FILE: usize = 1007;
 pub const IDM_TOGGLE_GOVERNOR: usize = 1008;
 pub const IDM_SHOW_TEMP_CHART: usize = 1050;
+pub const IDM_OPEN_LOG_DIR: usize = 1051;
+pub const IDM_EXPORT_CSV_1H: usize = 1052;
 
 /// Các Profile hoạt động của quạt Acer Predator
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -668,6 +670,12 @@ unsafe extern "system" fn wndproc(
                     IDM_SHOW_TEMP_CHART => {
                         crate::chart_window::show_or_focus_chart_window(ctx.telemetry.clone());
                     }
+                    IDM_EXPORT_CSV_1H => {
+                        handle_export_csv_1h(&ctx.telemetry);
+                    }
+                    IDM_OPEN_LOG_DIR => {
+                        handle_open_log_dir();
+                    }
                     IDM_CUSTOMIZE_CURVE => {
                         crate::curve_dialog::open_curve_dialog(ctx.cmd_sender.clone(), Some(ctx.state.clone()));
                     }
@@ -692,6 +700,53 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Mở thư mục chứa log telemetry bằng Windows Explorer.
+fn handle_open_log_dir() {
+    if let Err(e) = crate::logger::open_log_folder() {
+        eprintln!("[TRAY] Khong the mo thu muc log: {e}");
+    }
+}
+
+/// Trích xuất bản sao dữ liệu telemetry theo thứ tự thời gian, đảm bảo không panic khi mutex bận hoặc poisoned.
+fn collect_telemetry_samples(
+    telemetry: &std::sync::Mutex<crate::telemetry::TelemetryHistory>,
+) -> Vec<crate::telemetry::TelemetrySample> {
+    match telemetry.try_lock() {
+        Ok(hist) => hist.iter_chronological(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            eprintln!("[TRAY] Canh bao: TelemetryHistory mutex bi poisoned, dang phuc hoi du lieu.");
+            poisoned.into_inner().iter_chronological()
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            eprintln!("[TRAY] Canh bao: TelemetryHistory dang bi khoa tam thoi, thu khoa lai.");
+            match telemetry.lock() {
+                Ok(hist) => hist.iter_chronological(),
+                Err(poisoned) => poisoned.into_inner().iter_chronological(),
+            }
+        }
+    }
+}
+
+/// Xuất nhanh lịch sử telemetry (tối đa 1 giờ) ra file CSV snapshot và mở Explorer chọn file vừa tạo.
+fn handle_export_csv_1h(telemetry: &Arc<std::sync::Mutex<crate::telemetry::TelemetryHistory>>) {
+    let samples = collect_telemetry_samples(telemetry);
+    let dir = crate::logger::current_log_dir();
+    match crate::logger::TelemetryLogger::export_history_snapshot(&dir, &samples) {
+        Ok(csv_path) => {
+            if let Err(e) = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", csv_path.display()))
+                .spawn()
+            {
+                eprintln!("[TRAY] Khong the mo Explorer chon file CSV: {e}");
+                handle_open_log_dir();
+            }
+        }
+        Err(e) => {
+            eprintln!("[TRAY] Loi xuat snapshot CSV: {e}");
+        }
     }
 }
 
@@ -825,6 +880,18 @@ unsafe fn show_tray_menu(
     let _ = AppendMenuW(
         hmenu,
         MF_STRING,
+        IDM_EXPORT_CSV_1H,
+        w!("Xuất nhanh lịch sử 1 Giờ (CSV)"),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        IDM_OPEN_LOG_DIR,
+        w!("Mở thư mục Log telemetry..."),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
         IDM_CUSTOMIZE_CURVE,
         w!("Tự chỉnh Fan Curve (GUI)..."),
     );
@@ -871,6 +938,12 @@ unsafe fn show_tray_menu(
         }
         IDM_SHOW_TEMP_CHART => {
             crate::chart_window::show_or_focus_chart_window(telemetry);
+        }
+        IDM_EXPORT_CSV_1H => {
+            handle_export_csv_1h(&telemetry);
+        }
+        IDM_OPEN_LOG_DIR => {
+            handle_open_log_dir();
         }
         IDM_PROFILE_ACTIVE_CURVE => {
             state.set_profile(FanProfile::ActiveCurve);
@@ -1088,5 +1161,54 @@ mod tests {
             assert!(found.is_ok(), "FindWindowW must find PredatorFanTray");
             assert_eq!(found.unwrap(), hwnd);
         }
+    }
+
+    #[test]
+    fn test_menu_command_ids_unique() {
+        let ids = [
+            IDM_OPEN_DASHBOARD,
+            IDM_STATUS,
+            IDM_PROFILE_ACTIVE_CURVE,
+            IDM_PROFILE_TURBO,
+            IDM_PROFILE_SILENT,
+            IDM_RELOAD_CONFIG,
+            IDM_EXIT,
+            IDM_CUSTOMIZE_CURVE,
+            IDM_OPEN_CONFIG_FILE,
+            IDM_TOGGLE_GOVERNOR,
+            IDM_SHOW_TEMP_CHART,
+            IDM_OPEN_LOG_DIR,
+            IDM_EXPORT_CSV_1H,
+        ];
+        let unique: std::collections::HashSet<usize> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "All IDM_* command IDs must be unique");
+        assert!(ids.iter().all(|&id| id > 0 && id <= u16::MAX as usize));
+        assert_eq!(IDM_OPEN_LOG_DIR, 1051);
+        assert_eq!(IDM_EXPORT_CSV_1H, 1052);
+    }
+
+    #[test]
+    fn test_collect_telemetry_samples_non_panicking() {
+        let telemetry = Arc::new(std::sync::Mutex::new(crate::telemetry::TelemetryHistory::new()));
+        {
+            let mut guard = telemetry.lock().unwrap();
+            guard.push_with_timestamp(10, 62, 55, 42, 50, 48, 350, 180, 3800, 1950);
+        }
+
+        let samples = collect_telemetry_samples(&telemetry);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].cpu_temp, 62);
+
+        // Mô phỏng mutex bị poisoned để xác nhận không panic
+        let poisoned_ref = telemetry.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoned_ref.lock().unwrap();
+            panic!("intentional poison for test");
+        });
+        assert!(handle.join().is_err());
+
+        let recovered = collect_telemetry_samples(&telemetry);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].gpu_temp, 55);
     }
 }

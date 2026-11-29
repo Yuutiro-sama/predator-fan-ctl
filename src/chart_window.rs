@@ -67,6 +67,22 @@ impl ChartMode {
     }
 }
 
+/// Nút công cụ thao tác nhanh ở góc phải thanh Header
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartActionButton {
+    ExportCsv,
+    OpenLogDir,
+}
+
+impl ChartActionButton {
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::ExportCsv => "💾 Xuất CSV",
+            Self::OpenLogDir => "📂 Mở Log",
+        }
+    }
+}
+
 /// Màu sắc theo bảng màu Predator Dark Theme
 #[inline]
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -87,11 +103,14 @@ const COLOR_CROSSHAIR: COLORREF = rgb(120, 130, 150); // #788296
 const COLOR_TOOLTIP_BG: COLORREF = rgb(26, 29, 36);   // #1A1D24
 const COLOR_TOOLTIP_BORDER: COLORREF = rgb(70, 78, 92); // #464E5C
 
-// Bảng màu cho thanh Tab
+// Bảng màu cho thanh Tab và nút công cụ Header
 const COLOR_TAB_BG_ACTIVE: COLORREF = rgb(38, 45, 56);     // #262D38
 const COLOR_TAB_BG_INACTIVE: COLORREF = rgb(22, 25, 30);   // #16191E
 const COLOR_TAB_BORDER: COLORREF = rgb(65, 74, 90);        // #414A5A
 const COLOR_TAB_INDICATOR: COLORREF = rgb(0, 229, 255);    // #00E5FF
+const COLOR_BTN_BG_HOVER: COLORREF = rgb(38, 45, 56);      // #262D38
+const COLOR_BTN_BG_PRESSED: COLORREF = rgb(15, 17, 20);    // #0F1114
+const COLOR_BANNER_OK: COLORREF = rgb(52, 211, 153);       // #34D399
 
 /// Helper tỉ lệ tọa độ theo DPI (MulDiv(val, dpi, 96))
 #[inline]
@@ -193,12 +212,61 @@ pub fn hit_test_tab(x: i32, y: i32) -> Option<ChartMode> {
     hit_test_tab_dpi(x, y, 96)
 }
 
+/// Vị trí tọa độ của từng nút công cụ ở góc phải thanh Header thích ứng với DPI
+pub fn get_action_button_rect_dpi(btn: ChartActionButton, width: i32, dpi: u32) -> RECT {
+    let tab_ref = get_tab_rect_dpi(ChartMode::TempAndFan, dpi);
+    let top = tab_ref.top;
+    let bottom = tab_ref.bottom;
+
+    let right_edge = width - scale_dpi(20, dpi);
+    let gap = scale_dpi(6, dpi);
+    let open_w = scale_dpi(108, dpi);
+    let export_w = scale_dpi(104, dpi);
+
+    match btn {
+        ChartActionButton::OpenLogDir => RECT {
+            left: right_edge - open_w,
+            top,
+            right: right_edge,
+            bottom,
+        },
+        ChartActionButton::ExportCsv => {
+            let right = right_edge - open_w - gap;
+            RECT {
+                left: right - export_w,
+                top,
+                right,
+                bottom,
+            }
+        }
+    }
+}
+
+/// Hit-testing tìm nút công cụ ở góc phải thanh Header thích ứng với DPI
+pub fn hit_test_action_button_dpi(
+    x: i32,
+    y: i32,
+    width: i32,
+    dpi: u32,
+) -> Option<ChartActionButton> {
+    for &btn in &[ChartActionButton::ExportCsv, ChartActionButton::OpenLogDir] {
+        let r = get_action_button_rect_dpi(btn, width, dpi);
+        if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom {
+            return Some(btn);
+        }
+    }
+    None
+}
+
 /// Trạng thái dữ liệu nội bộ gắn với HWND
 struct ChartWindowState {
     telemetry: Arc<Mutex<TelemetryHistory>>,
     mouse_pos: Option<POINT>,
     is_mouse_tracking: bool,
     active_mode: ChartMode,
+    hovered_action: Option<ChartActionButton>,
+    pressed_action: Option<ChartActionButton>,
+    status_banner: Option<(String, std::time::Instant)>,
 }
 
 /// Mở hoặc đưa cửa sổ biểu đồ nhiệt độ lên phía trước (Singleton)
@@ -288,6 +356,9 @@ fn run_chart_window(telemetry: Arc<Mutex<TelemetryHistory>>) -> Result<()> {
             mouse_pos: None,
             is_mouse_tracking: false,
             active_mode: ChartMode::TempAndFan,
+            hovered_action: None,
+            pressed_action: None,
+            status_banner: None,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
@@ -505,6 +576,69 @@ unsafe fn paint_chart(hdc: HDC, width: i32, height: i32, state: &ChartWindowStat
     let _ = DeleteObject(tab_indicator_pen);
     let _ = DeleteObject(tab_border_pen);
 
+    // 2b. Vẽ 2 nút công cụ góc phải thanh Header ([💾 Xuất CSV], [📂 Mở Log]) - Font 11.0 pt
+    let btn_font = create_chart_dpi_font(dpi, 11.0, FW_SEMIBOLD.0 as i32);
+    let _ = SelectObject(hdc, btn_font);
+
+    for &btn in &[ChartActionButton::ExportCsv, ChartActionButton::OpenLogDir] {
+        let r = get_action_button_rect_dpi(btn, width, dpi);
+        let is_hovered = state.hovered_action == Some(btn);
+        let is_pressed = state.pressed_action == Some(btn) && is_hovered;
+
+        let bg_color = if is_pressed {
+            COLOR_BTN_BG_PRESSED
+        } else if is_hovered {
+            COLOR_BTN_BG_HOVER
+        } else {
+            COLOR_TAB_BG_INACTIVE
+        };
+        let border_color = if is_hovered && !is_pressed {
+            COLOR_CPU
+        } else {
+            COLOR_TAB_BORDER
+        };
+        let text_color = if is_hovered && !is_pressed {
+            COLOR_CPU
+        } else {
+            COLOR_TEXT_LIGHT
+        };
+
+        let btn_brush = CreateSolidBrush(bg_color);
+        FillRect(hdc, &r, btn_brush);
+        let _ = DeleteObject(btn_brush);
+
+        let btn_pen = CreatePen(PS_SOLID, 1, border_color);
+        let old_btn_pen = SelectObject(hdc, btn_pen);
+        let btn_border_pts = [
+            POINT { x: r.left, y: r.top },
+            POINT { x: r.right, y: r.top },
+            POINT { x: r.right, y: r.bottom },
+            POINT { x: r.left, y: r.bottom },
+            POINT { x: r.left, y: r.top },
+        ];
+        let _ = Polyline(hdc, &btn_border_pts);
+        let _ = SelectObject(hdc, old_btn_pen);
+        let _ = DeleteObject(btn_pen);
+
+        SetTextColor(hdc, text_color);
+        let mut text_rect = RECT {
+            left: r.left + scale_dpi(4, dpi),
+            top: r.top,
+            right: r.right - scale_dpi(4, dpi),
+            bottom: r.bottom,
+        };
+        let mut wide_label: Vec<u16> = btn.label().encode_utf16().collect();
+        let _ = DrawTextW(
+            hdc,
+            &mut wide_label,
+            &mut text_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+
+    let _ = SelectObject(hdc, tab_font);
+    let _ = DeleteObject(btn_font);
+
     // 3. Thanh trạng thái HUD thời gian thực (Live Infobar) - Font 12.5 pt Semi-Bold
     let tab_bottom = get_tab_rect_dpi(ChartMode::TempAndFan, dpi).bottom;
     let hud_top = tab_bottom + scale_dpi(8, dpi);
@@ -514,7 +648,7 @@ unsafe fn paint_chart(hdc: HDC, width: i32, height: i32, state: &ChartWindowStat
     let hud_x = scale_dpi(20, dpi);
     let hud_text_y = hud_top + (hud_h - (12.5 * dpi as f32 / 72.0).round() as i32) / 2;
 
-    match samples.last() {
+    let hud_right_end = match samples.last() {
         Some(s) => {
             if state.active_mode == ChartMode::TempAndFan {
                 let cpu_hud = format!("CPU: {}°C", s.cpu_temp);
@@ -538,6 +672,10 @@ unsafe fn paint_chart(hdc: HDC, width: i32, height: i32, state: &ChartWindowStat
                 let mut size_gpu = windows::Win32::Foundation::SIZE::default();
                 let _ = GetTextExtentPoint32W(hdc, &wide_gpu, &mut size_gpu);
 
+                let wide_main: Vec<u16> = main_hud.encode_utf16().collect();
+                let mut size_main = windows::Win32::Foundation::SIZE::default();
+                let _ = GetTextExtentPoint32W(hdc, &wide_main, &mut size_main);
+
                 let x_cpu = hud_x;
                 let x_sep1 = x_cpu + size_cpu.cx;
                 let x_gpu = x_sep1 + size_sep.cx;
@@ -549,6 +687,7 @@ unsafe fn paint_chart(hdc: HDC, width: i32, height: i32, state: &ChartWindowStat
                 draw_text_line(hdc, x_gpu, hud_text_y, &gpu_hud, COLOR_GPU);
                 draw_text_line(hdc, x_sep2, hud_text_y, sep, COLOR_TEXT_MUTED);
                 draw_text_line(hdc, x_main, hud_text_y, &main_hud, COLOR_MAINBOARD);
+                x_main + size_main.cx
             } else {
                 let cpu_hud = format!(
                     "CPU: {:.1}W | {:.2} GHz",
@@ -570,36 +709,68 @@ unsafe fn paint_chart(hdc: HDC, width: i32, height: i32, state: &ChartWindowStat
                 let mut size_bullet = windows::Win32::Foundation::SIZE::default();
                 let _ = GetTextExtentPoint32W(hdc, &wide_bullet, &mut size_bullet);
 
+                let wide_gpu: Vec<u16> = gpu_hud.encode_utf16().collect();
+                let mut size_gpu = windows::Win32::Foundation::SIZE::default();
+                let _ = GetTextExtentPoint32W(hdc, &wide_gpu, &mut size_gpu);
+
                 let x_bullet = hud_x + size_cpu.cx;
                 let x_gpu = x_bullet + size_bullet.cx;
 
                 draw_text_line(hdc, hud_x, hud_text_y, &cpu_hud, COLOR_CPU);
                 draw_text_line(hdc, x_bullet, hud_text_y, bullet, COLOR_TEXT_LIGHT);
                 draw_text_line(hdc, x_gpu, hud_text_y, &gpu_hud, COLOR_GPU);
+                x_gpu + size_gpu.cx
             }
         }
         None => {
-            if state.active_mode == ChartMode::TempAndFan {
-                draw_text_line(
-                    hdc,
-                    hud_x,
-                    hud_text_y,
-                    "CPU: --°C  |  GPU: --°C  |  Main: -- (Đang thu thập dữ liệu...)",
-                    COLOR_TEXT_MUTED,
-                );
+            let empty_hud = if state.active_mode == ChartMode::TempAndFan {
+                "CPU: --°C  |  GPU: --°C  |  Main: -- (Đang thu thập dữ liệu...)"
             } else {
-                draw_text_line(
+                "CPU: --.-W | -.-- GHz   •   GPU: --.-W | -.-- GHz (Đang thu thập dữ liệu...)"
+            };
+            let wide_empty: Vec<u16> = empty_hud.encode_utf16().collect();
+            let mut size_empty = windows::Win32::Foundation::SIZE::default();
+            let _ = GetTextExtentPoint32W(hdc, &wide_empty, &mut size_empty);
+            draw_text_line(hdc, hud_x, hud_text_y, empty_hud, COLOR_TEXT_MUTED);
+            hud_x + size_empty.cx
+        }
+    };
+
+    let _ = SelectObject(hdc, tab_font);
+    let _ = DeleteObject(hud_font);
+
+    // Thông báo trạng thái nhanh căn phải trên dòng HUD (hiệu lực < 4 giây, không đè lên HUD trái)
+    if let Some((ref banner_msg, created_at)) = state.status_banner {
+        if created_at.elapsed() < std::time::Duration::from_secs(4) {
+            let banner_left = (hud_right_end + scale_dpi(12, dpi)).max(hud_x);
+            let banner_right = width - scale_dpi(20, dpi);
+            if banner_right > banner_left + scale_dpi(40, dpi) {
+                let banner_font = create_chart_dpi_font(dpi, 11.0, FW_SEMIBOLD.0 as i32);
+                let _ = SelectObject(hdc, banner_font);
+                let banner_color = if banner_msg.starts_with('⚠') {
+                    COLOR_WARN_85
+                } else {
+                    COLOR_BANNER_OK
+                };
+                SetTextColor(hdc, banner_color);
+                let mut banner_rect = RECT {
+                    left: banner_left,
+                    top: hud_top,
+                    right: banner_right,
+                    bottom: hud_top + hud_h,
+                };
+                let mut wide_banner: Vec<u16> = banner_msg.encode_utf16().collect();
+                let _ = DrawTextW(
                     hdc,
-                    hud_x,
-                    hud_text_y,
-                    "CPU: --.-W | -.-- GHz   •   GPU: --.-W | -.-- GHz (Đang thu thập dữ liệu...)",
-                    COLOR_TEXT_MUTED,
+                    &mut wide_banner,
+                    &mut banner_rect,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
+                let _ = SelectObject(hdc, tab_font);
+                let _ = DeleteObject(banner_font);
             }
         }
     }
-
-    let _ = DeleteObject(hud_font);
 
     // 4. Xác định vùng đồ thị (Plot Area) thích ứng DPI
     let plot_left = scale_dpi(66, dpi);
@@ -1084,6 +1255,52 @@ unsafe fn paint_chart(hdc: HDC, width: i32, height: i32, state: &ChartWindowStat
     let _ = DeleteObject(tab_font);
 }
 
+/// Thực thi tác vụ của nút công cụ Header khi người dùng click hoàn chỉnh
+fn execute_action_button(state: &mut ChartWindowState, btn: ChartActionButton) {
+    match btn {
+        ChartActionButton::ExportCsv => {
+            let samples = if let Ok(hist) = state.telemetry.lock() {
+                hist.iter_chronological()
+            } else {
+                Vec::new()
+            };
+            let log_dir = crate::logger::current_log_dir();
+            match crate::logger::TelemetryLogger::export_history_snapshot(&log_dir, &samples) {
+                Ok(path) => {
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "snapshot.csv".to_string());
+                    state.status_banner = Some((
+                        format!("✓ Đã xuất: {}", file_name),
+                        std::time::Instant::now(),
+                    ));
+                }
+                Err(e) => {
+                    state.status_banner = Some((
+                        format!("⚠ Lỗi xuất CSV: {}", e),
+                        std::time::Instant::now(),
+                    ));
+                }
+            }
+        }
+        ChartActionButton::OpenLogDir => match crate::logger::open_log_folder() {
+            Ok(_) => {
+                state.status_banner = Some((
+                    "📂 Đã mở thư mục Log".to_string(),
+                    std::time::Instant::now(),
+                ));
+            }
+            Err(e) => {
+                state.status_banner = Some((
+                    format!("⚠ Lỗi mở Log: {}", e),
+                    std::time::Instant::now(),
+                ));
+            }
+        },
+    }
+}
+
 /// Window Procedure cho cửa sổ biểu đồ
 unsafe extern "system" fn chart_wndproc(
     hwnd: HWND,
@@ -1131,13 +1348,45 @@ unsafe extern "system" fn chart_wndproc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
             let dpi = get_window_dpi(hwnd);
-            if let Some(new_mode) = hit_test_tab_dpi(x, y, dpi) {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ChartWindowState;
-                if let Some(state) = ptr.as_mut() {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ChartWindowState;
+            if let Some(state) = ptr.as_mut() {
+                if let Some(new_mode) = hit_test_tab_dpi(x, y, dpi) {
+                    state.pressed_action = None;
                     if state.active_mode != new_mode {
                         state.active_mode = new_mode;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
+                } else {
+                    let mut client_rect = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut client_rect);
+                    let width = client_rect.right - client_rect.left;
+                    if let Some(btn) = hit_test_action_button_dpi(x, y, width, dpi) {
+                        state.hovered_action = Some(btn);
+                        state.pressed_action = Some(btn);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+            let mut client_rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client_rect);
+            let width = client_rect.right - client_rect.left;
+            let dpi = get_window_dpi(hwnd);
+
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ChartWindowState;
+            if let Some(state) = ptr.as_mut() {
+                let released = hit_test_action_button_dpi(x, y, width, dpi);
+                state.hovered_action = released;
+                if let Some(pressed) = state.pressed_action.take() {
+                    if released == Some(pressed) {
+                        execute_action_button(state, pressed);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
             }
             LRESULT(0)
@@ -1164,17 +1413,57 @@ unsafe extern "system" fn chart_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_REFRESH {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ChartWindowState;
+                if let Some(state) = ptr.as_mut() {
+                    if let Some((_, created_at)) = &state.status_banner {
+                        if created_at.elapsed() >= std::time::Duration::from_secs(4) {
+                            state.status_banner = None;
+                        }
+                    }
+                }
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let hit_test = (lparam.0 & 0xFFFF) as u16 as u32;
+            if hit_test == HTCLIENT {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                    let mut client_rect = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut client_rect);
+                    let width = client_rect.right - client_rect.left;
+                    let dpi = get_window_dpi(hwnd);
+                    if hit_test_tab_dpi(pt.x, pt.y, dpi).is_some()
+                        || hit_test_action_button_dpi(pt.x, pt.y, width, dpi).is_some()
+                    {
+                        if let Ok(hand_cursor) = LoadCursorW(None, IDC_HAND) {
+                            if !hand_cursor.0.is_null() {
+                                let _ = SetCursor(hand_cursor);
+                                return LRESULT(1);
+                            }
+                        }
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
+            let mut client_rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client_rect);
+            let width = client_rect.right - client_rect.left;
+            let dpi = get_window_dpi(hwnd);
+
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ChartWindowState;
             if let Some(state) = ptr.as_mut() {
                 state.mouse_pos = Some(POINT { x, y });
+                let new_hovered = hit_test_action_button_dpi(x, y, width, dpi);
+                let _hovered_changed = state.hovered_action != new_hovered;
+                state.hovered_action = new_hovered;
+
                 if !state.is_mouse_tracking {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1194,15 +1483,18 @@ unsafe extern "system" fn chart_wndproc(
             if let Some(state) = ptr.as_mut() {
                 state.mouse_pos = None;
                 state.is_mouse_tracking = false;
+                state.hovered_action = None;
+                state.pressed_action = None;
             }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
             // Giới hạn kích thước tối thiểu khi người dùng co dãn cửa sổ (thích ứng DPI)
+            // Đảm bảo ở min width (780 * dpi/96), nút [💾 Xuất CSV] không bao giờ đè lên tab Clock
             let dpi = get_window_dpi(hwnd);
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            mmi.ptMinTrackSize.x = scale_dpi(600, dpi);
+            mmi.ptMinTrackSize.x = scale_dpi(780, dpi);
             mmi.ptMinTrackSize.y = scale_dpi(400, dpi);
             LRESULT(0)
         }
@@ -1406,6 +1698,9 @@ mod tests {
             mouse_pos: None,
             is_mouse_tracking: false,
             active_mode: ChartMode::TempAndFan,
+            hovered_action: None,
+            pressed_action: None,
+            status_banner: None,
         };
 
         // Khi rỗng
@@ -1523,5 +1818,116 @@ mod tests {
         assert_eq!(segments.len(), 2, "Phải tách thành 2 đoạn riêng biệt khi có mẫu 0°C");
         assert_eq!(segments[0], vec![50, 52]);
         assert_eq!(segments[1], vec![55, 56]);
+    }
+
+    #[test]
+    fn test_action_button_labels_and_layout_no_overlap() {
+        assert_eq!(ChartActionButton::ExportCsv.label(), "💾 Xuất CSV");
+        assert_eq!(ChartActionButton::OpenLogDir.label(), "📂 Mở Log");
+
+        // 1. Tại 96 DPI với chiều rộng mặc định 860px
+        let tab_ref_96 = get_tab_rect_dpi(ChartMode::TempAndFan, 96);
+        let clock_96 = get_tab_rect_dpi(ChartMode::Clock, 96);
+        let export_860 = get_action_button_rect_dpi(ChartActionButton::ExportCsv, 860, 96);
+        let open_860 = get_action_button_rect_dpi(ChartActionButton::OpenLogDir, 860, 96);
+
+        assert_eq!(export_860.top, tab_ref_96.top);
+        assert_eq!(export_860.bottom, tab_ref_96.bottom);
+        assert_eq!(open_860.top, tab_ref_96.top);
+        assert_eq!(open_860.bottom, tab_ref_96.bottom);
+
+        assert_eq!(open_860.right, 860 - 20);
+        assert_eq!(open_860.right - open_860.left, 108);
+        assert_eq!(export_860.right, open_860.left - 6);
+        assert_eq!(export_860.right - export_860.left, 104);
+        assert!(export_860.left > clock_96.right);
+
+        assert_eq!(
+            hit_test_action_button_dpi(export_860.left, export_860.top, 860, 96),
+            Some(ChartActionButton::ExportCsv)
+        );
+        assert_eq!(
+            hit_test_action_button_dpi(export_860.right, export_860.bottom, 860, 96),
+            Some(ChartActionButton::ExportCsv)
+        );
+        assert_eq!(
+            hit_test_action_button_dpi(open_860.left + 10, open_860.top + 10, 860, 96),
+            Some(ChartActionButton::OpenLogDir)
+        );
+        assert_eq!(
+            hit_test_action_button_dpi(export_860.right + 3, export_860.top + 10, 860, 96),
+            None
+        );
+        assert_eq!(
+            hit_test_action_button_dpi(clock_96.left + 10, clock_96.top + 10, 860, 96),
+            None
+        );
+
+        // 2. Tại 96 DPI với chiều rộng tối thiểu 780px
+        let export_780 = get_action_button_rect_dpi(ChartActionButton::ExportCsv, 780, 96);
+        let open_780 = get_action_button_rect_dpi(ChartActionButton::OpenLogDir, 780, 96);
+        assert_eq!(open_780.right, 760);
+        assert_eq!(open_780.left, 652);
+        assert_eq!(export_780.right, 646);
+        assert_eq!(export_780.left, 542);
+        assert!(
+            export_780.left > clock_96.right,
+            "ExportCsv ({}) không được đè lên tab Clock ({})",
+            export_780.left,
+            clock_96.right
+        );
+        assert_eq!(
+            hit_test_action_button_dpi(542, 20, 780, 96),
+            Some(ChartActionButton::ExportCsv)
+        );
+        assert_eq!(
+            hit_test_action_button_dpi(700, 20, 780, 96),
+            Some(ChartActionButton::OpenLogDir)
+        );
+        assert_eq!(hit_test_action_button_dpi(700, 5, 780, 96), None);
+        assert_eq!(hit_test_action_button_dpi(700, 35, 780, 96), None);
+
+        // 3. Tại 120 DPI với chiều rộng 1075px (860 * 1.25)
+        let tab_ref_120 = get_tab_rect_dpi(ChartMode::TempAndFan, 120);
+        let clock_120 = get_tab_rect_dpi(ChartMode::Clock, 120);
+        let export_120 = get_action_button_rect_dpi(ChartActionButton::ExportCsv, 1075, 120);
+        let open_120 = get_action_button_rect_dpi(ChartActionButton::OpenLogDir, 1075, 120);
+
+        assert_eq!(export_120.top, tab_ref_120.top);
+        assert_eq!(export_120.bottom, tab_ref_120.bottom);
+        assert_eq!(open_120.top, tab_ref_120.top);
+        assert_eq!(open_120.bottom, tab_ref_120.bottom);
+        assert_eq!(open_120.right, 1075 - scale_dpi(20, 120));
+        assert_eq!(open_120.right - open_120.left, scale_dpi(108, 120));
+        assert_eq!(export_120.right, open_120.left - scale_dpi(6, 120));
+        assert_eq!(export_120.right - export_120.left, scale_dpi(104, 120));
+        assert!(
+            export_120.left > clock_120.right,
+            "120 DPI ExportCsv ({}) không được đè lên tab Clock ({})",
+            export_120.left,
+            clock_120.right
+        );
+
+        assert_eq!(
+            hit_test_action_button_dpi(export_120.left + 10, export_120.top + 10, 1075, 120),
+            Some(ChartActionButton::ExportCsv)
+        );
+        assert_eq!(
+            hit_test_action_button_dpi(open_120.left + 10, open_120.top + 10, 1075, 120),
+            Some(ChartActionButton::OpenLogDir)
+        );
+        assert_eq!(
+            hit_test_action_button_dpi(export_120.right + 2, export_120.top + 10, 1075, 120),
+            None
+        );
+        assert_eq!(
+            hit_test_action_button_dpi(clock_120.right, clock_120.top + 10, 1075, 120),
+            None
+        );
+
+        // Kiểm tra thêm ở chiều rộng tối thiểu 120 DPI (scale_dpi(780, 120) = 975)
+        let export_min_120 =
+            get_action_button_rect_dpi(ChartActionButton::ExportCsv, scale_dpi(780, 120), 120);
+        assert!(export_min_120.left > clock_120.right);
     }
 }

@@ -30,7 +30,8 @@ use predator_fan_ctl::curve::evaluate_curve;
 use predator_fan_ctl::fan_backend::{
     AcerWmiBackend, DirectEcBackend, EcRegisterMap, FanController,
 };
-use predator_fan_ctl::governor::ThermalGovernor;
+use predator_fan_ctl::governor::{ThermalCapPhase, ThermalGovernor};
+use predator_fan_ctl::logger::{current_epoch_secs, TelemetryLogRecord, TelemetryLogger};
 use predator_fan_ctl::scm::ServiceGuard;
 use predator_fan_ctl::sensor::SystemTelemetryReader;
 use predator_fan_ctl::tray::{FanProfile, TrayCommand, TrayManager};
@@ -40,6 +41,66 @@ static GLOBAL_RUNNING: AtomicBool = AtomicBool::new(true);
 
 /// Lưu trữ HWND của cửa sổ khay hệ thống để nhận tín hiệu ngắt từ Console Handler
 static GLOBAL_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Bộ ghi log telemetry toàn cục phục vụ flush khẩn cấp trong panic hook
+static GLOBAL_LOGGER: Mutex<Option<Arc<TelemetryLogger>>> = Mutex::new(None);
+
+/// Đóng gói dữ liệu telemetry & trạng thái Governor thành bản ghi CSV 18 cột thuần túy.
+#[allow(clippy::too_many_arguments)]
+fn build_telemetry_log_record(
+    epoch_s: u64,
+    cpu_temp: u32,
+    gpu_temp: u32,
+    sys_temp: u32,
+    cpu_power_dw: u16,
+    gpu_power_dw: u16,
+    cpu_mhz: u16,
+    gpu_mhz: u16,
+    cpu_fan_pct: u8,
+    gpu_fan_pct: u8,
+    cpu_fan_rpm: u32,
+    gpu_fan_rpm: u32,
+    profile: FanProfile,
+    gov_enabled: bool,
+    phase: ThermalCapPhase,
+    current_cap_mhz: u32,
+    current_epp: u32,
+) -> TelemetryLogRecord {
+    let fan_profile = match profile {
+        FanProfile::ActiveCurve => "ActiveCurve",
+        FanProfile::Turbo => "TurboMax",
+        FanProfile::Silent => "Silent",
+    };
+
+    let (gov_phase, gov_cap_mhz) = if !gov_enabled {
+        ("Disabled", 0)
+    } else {
+        match phase {
+            ThermalCapPhase::CappedCooling => ("CappedCooling", current_cap_mhz),
+            ThermalCapPhase::NormalUnlocked => ("NormalUnlocked", 0),
+        }
+    };
+
+    TelemetryLogRecord {
+        epoch_s,
+        cpu_temp: cpu_temp.min(u8::MAX as u32) as u8,
+        gpu_temp: gpu_temp.min(u8::MAX as u32) as u8,
+        sys_temp: sys_temp.min(u8::MAX as u32) as u8,
+        cpu_power_dw,
+        gpu_power_dw,
+        cpu_mhz,
+        gpu_mhz,
+        cpu_fan_pct,
+        gpu_fan_pct,
+        cpu_fan_rpm: cpu_fan_rpm.min(u16::MAX as u32) as u16,
+        gpu_fan_rpm: gpu_fan_rpm.min(u16::MAX as u32) as u16,
+        fan_profile,
+        gov_enabled,
+        gov_phase,
+        gov_cap_mhz,
+        gov_epp: current_epp.min(255) as u8,
+    }
+}
 
 /// Fallback Dummy Backend khi chạy trên môi trường không có phần cứng Acer hoặc chưa có driver EC
 struct FallbackBackend;
@@ -198,6 +259,12 @@ fn main() {
             ..Default::default()
         });
         emergency_gov.reset_to_maximum();
+        if let Ok(guard) = GLOBAL_LOGGER.try_lock() {
+            if let Some(logger) = guard.as_ref().cloned() {
+                drop(guard);
+                logger.flush();
+            }
+        }
         default_panic_hook(panic_info);
     }));
 
@@ -283,6 +350,18 @@ fn main() {
     println!("[CONFIG] Polling interval: {}ms, Backend: '{}', Path: '{}'",
         config.poll_interval_ms, config.backend, config_path.display());
 
+    // 4b. Khởi tạo Telemetry CSV Logger chạy nền (non-blocking bounded channel)
+    let telemetry_logger = Arc::new(TelemetryLogger::start(config.logging.clone()));
+    if let Ok(mut g) = GLOBAL_LOGGER.lock() {
+        *g = Some(telemetry_logger.clone());
+    }
+    println!(
+        "[LOGGER] Telemetry CSV logger ready at '{}' (enabled: {}, interval: {}s)",
+        telemetry_logger.active_log_dir().display(),
+        config.logging.enabled,
+        config.logging.interval_secs
+    );
+
     // 5. Quản lý Windows Service OEM qua Win32 SCM API (tương thích đa thế hệ PredatorSense 3.0 - 5.0)
     let candidate_services = [
         config.service_name.as_str(),
@@ -306,6 +385,10 @@ fn main() {
         Ok(t) => t,
         Err(e) => {
             eprintln!("[FATAL] Failed to create System Tray Icon: {e}");
+            telemetry_logger.shutdown();
+            if let Ok(mut g) = GLOBAL_LOGGER.lock() {
+                *g = None;
+            }
             service_guard.restore();
             return;
         }
@@ -320,6 +403,7 @@ fn main() {
     let worker_running_clone = worker_running.clone();
     let worker_tray_handle = tray_handle.clone();
     let worker_telemetry = telemetry.clone();
+    let worker_logger = telemetry_logger.clone();
     let mut worker_config = config.clone();
 
     let worker_handle = thread::spawn(move || {
@@ -396,6 +480,31 @@ fn main() {
 
         let mut last_watchdog_refresh = Instant::now();
         let mut tick_count: u64 = 0;
+        let mut log_tick_counter: u64 = 0;
+
+        if worker_config.logging.enabled {
+            let init_rec = build_telemetry_log_record(
+                current_epoch_secs(),
+                init_cpu_t,
+                init_gpu_t,
+                init_sys_t,
+                init_cpu_power,
+                init_gpu_power,
+                init_cpu_mhz,
+                init_gpu_mhz,
+                last_cpu_speed,
+                last_gpu_speed,
+                init_cpu_rpm,
+                init_gpu_rpm,
+                worker_tray_handle.get_profile(),
+                governor.config.enabled,
+                governor.current_phase(),
+                governor.current_cap_mhz,
+                governor.current_epp,
+            );
+            worker_logger.try_log(init_rec);
+            log_tick_counter = 1;
+        }
 
         while worker_running_clone.load(Ordering::Relaxed) && GLOBAL_RUNNING.load(Ordering::Relaxed) {
             // Xử lý các lệnh từ menu khay hệ thống (non-blocking, phản hồi tức thời trong 200ms)
@@ -437,6 +546,14 @@ fn main() {
                             governor.config.target_temp,
                             governor.is_capped(),
                             governor.resolve_cap_mhz(),
+                        );
+                        worker_logger.update_config(reloaded.logging.clone());
+                        log_tick_counter = 0;
+                        println!(
+                            "[LOGGER] Updated logging config (enabled: {}, interval: {}s, dir: '{}')",
+                            reloaded.logging.enabled,
+                            reloaded.logging.interval_secs,
+                            worker_logger.active_log_dir().display()
                         );
                         worker_config = reloaded;
                         last_cpu_speed = 255;
@@ -570,6 +687,33 @@ fn main() {
                     )
                 };
                 worker_tray_handle.update_tooltip(&tip);
+
+                if worker_config.logging.enabled {
+                    let interval = worker_config.logging.interval_secs.max(1);
+                    if log_tick_counter.is_multiple_of(interval) {
+                        let rec = build_telemetry_log_record(
+                            current_epoch_secs(),
+                            cpu_temp,
+                            gpu_temp,
+                            system_temp,
+                            cpu_power,
+                            gpu_power,
+                            cpu_mhz,
+                            gpu_mhz,
+                            target_cpu_speed,
+                            target_gpu_speed,
+                            cpu_rpm,
+                            gpu_rpm,
+                            active_profile,
+                            governor.config.enabled,
+                            governor.current_phase(),
+                            governor.current_cap_mhz,
+                            governor.current_epp,
+                        );
+                        worker_logger.try_log(rec);
+                    }
+                    log_tick_counter = log_tick_counter.wrapping_add(1);
+                }
             }
 
             // Ngủ chu kỳ nhịp Fast Tick 200ms (5 Hz)
@@ -610,6 +754,12 @@ fn main() {
 
     if let Err(e) = worker_handle.join() {
         eprintln!("[WARN] Worker thread join error: {:?}", e);
+    }
+
+    println!("[LOGGER] Flushing and shutting down telemetry logger...");
+    telemetry_logger.shutdown();
+    if let Ok(mut g) = GLOBAL_LOGGER.lock() {
+        *g = None;
     }
 
     // 10. Khôi phục dịch vụ OEM Windows (PredatorSenseService)
@@ -658,5 +808,124 @@ mod tests {
         }
 
         assert_eq!(slow_tick_count, 5, "Trong 5 giây (25 Fast Ticks), phải có đúng 5 Slow Ticks (1000ms/tick)");
+    }
+
+    #[test]
+    fn test_build_telemetry_log_record_profiles_and_governor_phases() {
+        let unlocked = build_telemetry_log_record(
+            1_795_804_500,
+            68,
+            61,
+            44,
+            425,
+            583,
+            3950,
+            1890,
+            62,
+            58,
+            3420,
+            3280,
+            FanProfile::ActiveCurve,
+            true,
+            ThermalCapPhase::NormalUnlocked,
+            3800,
+            25,
+        );
+        assert_eq!(unlocked.epoch_s, 1_795_804_500);
+        assert_eq!(unlocked.cpu_temp, 68);
+        assert_eq!(unlocked.gpu_temp, 61);
+        assert_eq!(unlocked.sys_temp, 44);
+        assert_eq!(unlocked.cpu_power_dw, 425);
+        assert_eq!(unlocked.gpu_power_dw, 583);
+        assert_eq!(unlocked.cpu_mhz, 3950);
+        assert_eq!(unlocked.gpu_mhz, 1890);
+        assert_eq!(unlocked.cpu_fan_pct, 62);
+        assert_eq!(unlocked.gpu_fan_pct, 58);
+        assert_eq!(unlocked.cpu_fan_rpm, 3420);
+        assert_eq!(unlocked.gpu_fan_rpm, 3280);
+        assert_eq!(unlocked.fan_profile, "ActiveCurve");
+        assert!(unlocked.gov_enabled);
+        assert_eq!(unlocked.gov_phase, "NormalUnlocked");
+        assert_eq!(unlocked.gov_cap_mhz, 0);
+        assert_eq!(unlocked.gov_epp, 25);
+
+        let capped = build_telemetry_log_record(
+            1_795_804_502,
+            87,
+            74,
+            52,
+            612,
+            950,
+            3800,
+            2100,
+            100,
+            100,
+            5400,
+            5200,
+            FanProfile::Turbo,
+            true,
+            ThermalCapPhase::CappedCooling,
+            3800,
+            65,
+        );
+        assert_eq!(capped.fan_profile, "TurboMax");
+        assert!(capped.gov_enabled);
+        assert_eq!(capped.gov_phase, "CappedCooling");
+        assert_eq!(capped.gov_cap_mhz, 3800);
+        assert_eq!(capped.gov_epp, 65);
+
+        let disabled = build_telemetry_log_record(
+            1_795_804_504,
+            52,
+            45,
+            39,
+            180,
+            120,
+            3200,
+            1200,
+            25,
+            25,
+            1800,
+            1750,
+            FanProfile::Silent,
+            false,
+            ThermalCapPhase::CappedCooling,
+            3600,
+            25,
+        );
+        assert_eq!(disabled.fan_profile, "Silent");
+        assert!(!disabled.gov_enabled);
+        assert_eq!(disabled.gov_phase, "Disabled");
+        assert_eq!(disabled.gov_cap_mhz, 0);
+        assert_eq!(disabled.gov_epp, 25);
+    }
+
+    #[test]
+    fn test_build_telemetry_log_record_clamps_out_of_range_values() {
+        let clamped = build_telemetry_log_record(
+            1_795_804_506,
+            300,
+            260,
+            999,
+            400,
+            500,
+            4100,
+            1950,
+            80,
+            75,
+            70_000,
+            80_000,
+            FanProfile::ActiveCurve,
+            true,
+            ThermalCapPhase::NormalUnlocked,
+            4100,
+            300,
+        );
+        assert_eq!(clamped.cpu_temp, 255);
+        assert_eq!(clamped.gpu_temp, 255);
+        assert_eq!(clamped.sys_temp, 255);
+        assert_eq!(clamped.cpu_fan_rpm, u16::MAX);
+        assert_eq!(clamped.gpu_fan_rpm, u16::MAX);
+        assert_eq!(clamped.gov_epp, 255);
     }
 }

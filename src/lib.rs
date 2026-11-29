@@ -5,6 +5,7 @@ pub mod curve_dialog;
 pub mod dashboard_window;
 pub mod fan_backend;
 pub mod governor;
+pub mod logger;
 pub mod scm;
 pub mod sensor;
 pub mod telemetry;

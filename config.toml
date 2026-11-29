@@ -46,3 +46,12 @@ speed = 60
 [[gpu_curve]]
 temp = 80
 speed = 100
+
+# Ghi log lịch sử telemetry định kỳ ra file CSV (19 cột chuẩn RFC 4180, RAM Batch Buffer + Open-Append-Close)
+[logging]
+enabled = true
+interval_secs = 2          # Chu kỳ ghi đĩa (1..=3600 giây). Mặc định 2s (~2.2–4.5 MB/ngày)
+flush_interval_secs = 10   # Chu kỳ xả RAM Batch Buffer xuống đĩa (1..=300 giây)
+max_file_size_mb = 10      # Ngưỡng xoay vòng theo dung lượng mỗi file (1..=100 MB)
+retention_days = 14        # Số ngày lưu giữ tối đa trước khi tự động xóa (1..=365 ngày)
+directory = ""             # Để trống = tự động chọn <exe_dir>\logs -> %LOCALAPPDATA%\PredatorFanCtl\logs -> %TEMP%\PredatorFanCtl\logs

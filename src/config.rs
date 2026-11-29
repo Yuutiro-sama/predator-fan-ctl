@@ -125,6 +125,56 @@ impl Default for ThermalGovernorConfig {
     }
 }
 
+const fn default_logging_enabled() -> bool {
+    true
+}
+
+const fn default_logging_interval_secs() -> u64 {
+    2
+}
+
+const fn default_logging_flush_interval_secs() -> u64 {
+    10
+}
+
+const fn default_logging_max_file_size_mb() -> u32 {
+    10
+}
+
+const fn default_logging_retention_days() -> u32 {
+    14
+}
+
+/// Cấu hình ghi log lịch sử telemetry định kỳ ra file CSV.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoggingConfig {
+    #[serde(default = "default_logging_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_logging_interval_secs")]
+    pub interval_secs: u64,
+    #[serde(default = "default_logging_flush_interval_secs")]
+    pub flush_interval_secs: u64,
+    #[serde(default = "default_logging_max_file_size_mb")]
+    pub max_file_size_mb: u32,
+    #[serde(default = "default_logging_retention_days")]
+    pub retention_days: u32,
+    #[serde(default)]
+    pub directory: String,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_logging_enabled(),
+            interval_secs: default_logging_interval_secs(),
+            flush_interval_secs: default_logging_flush_interval_secs(),
+            max_file_size_mb: default_logging_max_file_size_mb(),
+            retention_days: default_logging_retention_days(),
+            directory: String::new(),
+        }
+    }
+}
+
 const fn default_poll_interval_ms() -> u64 {
     1000
 }
@@ -184,6 +234,9 @@ pub struct Config {
 
     #[serde(default)]
     pub thermal_governor: ThermalGovernorConfig,
+
+    #[serde(default)]
+    pub logging: LoggingConfig,
 }
 
 impl Default for Config {
@@ -197,6 +250,7 @@ impl Default for Config {
             cpu_curve: default_cpu_curve(),
             gpu_curve: default_gpu_curve(),
             thermal_governor: ThermalGovernorConfig::default(),
+            logging: LoggingConfig::default(),
         }
     }
 }
@@ -251,6 +305,12 @@ impl Config {
             self.thermal_governor.max_epp = self.thermal_governor.max_epp.clamp(10, 100);
         }
         self.thermal_governor.min_throttle_pct = self.thermal_governor.min_throttle_pct.clamp(20, 100);
+
+        self.logging.interval_secs = self.logging.interval_secs.clamp(1, 3600);
+        self.logging.flush_interval_secs = self.logging.flush_interval_secs.clamp(1, 300);
+        self.logging.max_file_size_mb = self.logging.max_file_size_mb.clamp(1, 100);
+        self.logging.retention_days = self.logging.retention_days.clamp(1, 365);
+        self.logging.directory = self.logging.directory.trim().to_string();
     }
 
     /// Tải cấu hình từ đường dẫn chỉ định.
@@ -520,5 +580,87 @@ backend = "ec"
     fn test_get_config_path() {
         let path = get_config_path();
         assert!(path.to_string_lossy().ends_with("config.toml"));
+    }
+
+    #[test]
+    fn test_logging_defaults_and_backward_compat() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.logging.enabled);
+        assert_eq!(default_cfg.logging.interval_secs, 2);
+        assert_eq!(default_cfg.logging.flush_interval_secs, 10);
+        assert_eq!(default_cfg.logging.max_file_size_mb, 10);
+        assert_eq!(default_cfg.logging.retention_days, 14);
+        assert_eq!(default_cfg.logging.directory, "");
+
+        let legacy_toml = r#"
+poll_interval_ms = 1000
+backend = "wmi"
+manage_predator_service = false
+service_name = "PredatorSenseService"
+
+[thermal_governor]
+enabled = true
+target_cpu_temp = 75
+"#;
+        let parsed = Config::parse_str(legacy_toml).expect("Phải tương thích ngược config cũ");
+        assert_eq!(parsed.logging, LoggingConfig::default());
+    }
+
+    #[test]
+    fn test_logging_sanitize_bounds() {
+        let low_toml = r#"
+[logging]
+enabled = false
+interval_secs = 0
+flush_interval_secs = 0
+max_file_size_mb = 0
+retention_days = 0
+directory = "  C:\\logs  "
+"#;
+        let low_cfg = Config::parse_str(low_toml).expect("Phải parse thành công biên dưới");
+        assert!(!low_cfg.logging.enabled);
+        assert_eq!(low_cfg.logging.interval_secs, 1);
+        assert_eq!(low_cfg.logging.flush_interval_secs, 1);
+        assert_eq!(low_cfg.logging.max_file_size_mb, 1);
+        assert_eq!(low_cfg.logging.retention_days, 1);
+        assert_eq!(low_cfg.logging.directory, "C:\\logs");
+
+        let high_toml = r#"
+[logging]
+interval_secs = 99999
+flush_interval_secs = 9999
+max_file_size_mb = 999
+retention_days = 9999
+"#;
+        let high_cfg = Config::parse_str(high_toml).expect("Phải parse thành công biên trên");
+        assert!(high_cfg.logging.enabled);
+        assert_eq!(high_cfg.logging.interval_secs, 3600);
+        assert_eq!(high_cfg.logging.flush_interval_secs, 300);
+        assert_eq!(high_cfg.logging.max_file_size_mb, 100);
+        assert_eq!(high_cfg.logging.retention_days, 365);
+        assert!(high_cfg.logging.directory.is_empty());
+    }
+
+    #[test]
+    fn test_logging_save_to_and_load_or_default() {
+        let temp_dir = std::env::temp_dir();
+        let test_file = temp_dir.join("test_logging_save_reload_predator.toml");
+        let _ = fs::remove_file(&test_file);
+
+        let mut cfg = Config::default();
+        cfg.logging = LoggingConfig {
+            enabled: false,
+            interval_secs: 5,
+            flush_interval_secs: 30,
+            max_file_size_mb: 25,
+            retention_days: 30,
+            directory: r"D:\PredatorLogs".to_string(),
+        };
+
+        cfg.save_to(&test_file).expect("save_to phải thành công");
+        let loaded = Config::load_or_default(&test_file);
+        assert_eq!(loaded.logging, cfg.logging);
+
+        let _ = fs::remove_file(test_file);
     }
 }
