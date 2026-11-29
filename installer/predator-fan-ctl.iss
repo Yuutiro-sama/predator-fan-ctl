@@ -1,6 +1,6 @@
 ; installer/predator-fan-ctl.iss
 #define MyAppName "Predator Fan Controller"
-#define MyAppVersion "1.5.6"
+#define MyAppVersion "1.5.7"
 #define MyAppPublisher "Predator Thermal Engineering"
 #define MyAppExeName "predator-fan-ctl.exe"
 

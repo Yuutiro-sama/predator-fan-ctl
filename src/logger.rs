@@ -12,8 +12,9 @@
 //! - Tự động nhảy sang `_02.csv`, `_03.csv` khi gặp `ERROR_SHARING_VIOLATION` (OS error 32/33) hoặc Header-Mismatch.
 //! - Tự động fallback thư mục ghi an toàn 4 tầng để tránh `PermissionDenied` trong `Program Files`.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,6 +35,9 @@ pub const CSV_HEADER: &str = "date,time,cpu_temp_c,gpu_temp_c,sys_temp_c,cpu_pow
 
 /// Số file `telemetry_*.csv` tối đa được giữ lại trong thư mục log.
 const MAX_TELEMETRY_LOG_FILES: usize = 60;
+
+/// Chu kỳ dọn dẹp log cũ định kỳ trên luồng nền (15 phút).
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// Ngưỡng kích thước RAM batch buffer (16 KB) kích hoạt flush ngay xuống đĩa.
 const RAM_BATCH_FLUSH_BYTES: usize = 16 * 1024;
@@ -471,16 +475,62 @@ fn flush_via_handle(handle: &ActiveLoggerHandle) {
     }
 }
 
-/// Dọn dẹp các file `telemetry_*.csv` cũ quá `retention_days` hoặc vượt quá giới hạn 60 file.
+#[inline]
+fn is_debug_logging_enabled() -> bool {
+    static DEBUG_ENABLED: OnceLock<bool> = OnceLock::new();
+    *DEBUG_ENABLED.get_or_init(|| {
+        std::env::var("PREDATOR_FAN_DEBUG")
+            .map(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true")
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[inline]
+fn remove_file_quiet(path: &Path) {
+    if let Err(err) = fs::remove_file(path) {
+        if is_debug_logging_enabled() {
+            eprintln!("[TelemetryLogger] Failed to remove {}: {err}", path.display());
+        }
+    }
+}
+
+#[inline]
+fn is_same_filename(a: &OsStr, b: &OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+#[inline]
+fn telemetry_filename(date_key: &str, roll_index: u32) -> String {
+    let idx = roll_index.max(1);
+    if idx == 1 {
+        format!("telemetry_{date_key}.csv")
+    } else {
+        format!("telemetry_{date_key}_{idx:02}.csv")
+    }
+}
+
+/// Dọn dẹp các file `telemetry_*.csv` cũ quá `retention_days` (tính theo thời điểm tạo file) hoặc vượt quá giới hạn 60 file.
 ///
-/// Bỏ qua lỗi xóa nếu file đang bị khóa và tuyệt đối không chạm tới `snapshot_*.csv` hay `config.toml`.
-pub fn cleanup_old_logs(dir: &Path, retention_days: u32) {
+/// Bảo vệ tuyệt đối file `active_path` đang ghi, bỏ qua lỗi xóa nếu file đang bị khóa
+/// và tuyệt đối không chạm tới `snapshot_*.csv` hay `config.toml`.
+pub fn cleanup_old_logs(dir: &Path, retention_days: u32, active_path: Option<&Path>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
 
     let now = SystemTime::now();
-    let max_age = Duration::from_secs((retention_days.max(1) as u64).saturating_mul(86_400));
+    let max_age = Duration::from_secs(u64::from(retention_days.max(1)).saturating_mul(86_400));
+    let active_name = active_path.and_then(|p| p.file_name());
     let mut survivors: Vec<(SystemTime, PathBuf)> = Vec::new();
 
     for entry in entries.flatten() {
@@ -502,15 +552,16 @@ pub fn cleanup_old_logs(dir: &Path, retention_days: u32) {
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let Ok(modified) = meta.modified() else {
+        let Ok(created) = meta.created().or_else(|_| meta.modified()) else {
             continue;
         };
 
-        let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
-        if age > max_age {
-            let _ = fs::remove_file(entry.path());
+        let is_active = active_name.is_some_and(|active| is_same_filename(&file_name, active));
+        let age = now.duration_since(created).unwrap_or(Duration::ZERO);
+        if !is_active && age >= max_age {
+            remove_file_quiet(&entry.path());
         } else {
-            survivors.push((modified, entry.path()));
+            survivors.push((created, entry.path()));
         }
     }
 
@@ -518,7 +569,14 @@ pub fn cleanup_old_logs(dir: &Path, retention_days: u32) {
         // Giữ lại các file mới nhất; tie-break theo tên giảm dần để đảm bảo tính tất định.
         survivors.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         for (_, old_path) in &survivors[MAX_TELEMETRY_LOG_FILES..] {
-            let _ = fs::remove_file(old_path);
+            if active_name.is_some_and(|active| {
+                old_path
+                    .file_name()
+                    .is_some_and(|name| is_same_filename(name, active))
+            }) {
+                continue;
+            }
+            remove_file_quiet(old_path);
         }
     }
 }
@@ -534,9 +592,21 @@ fn open_append_shared(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        opts.share_mode(0x7);
+        // SYNCHRONIZE (0x0010_0000) | FILE_WRITE_ATTRIBUTES (0x0100) | FILE_READ_ATTRIBUTES (0x0080) | FILE_APPEND_DATA (0x0004)
+        opts.access_mode(0x0010_0184).share_mode(0x7);
     }
     opts.open(path)
+}
+
+fn reset_new_file_times(file: &File) -> std::io::Result<()> {
+    let now = SystemTime::now();
+    let mut times = FileTimes::new().set_modified(now);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTimesExt;
+        times = times.set_created(now);
+    }
+    file.set_times(times)
 }
 
 fn file_matches_csv_header(path: &Path) -> std::io::Result<bool> {
@@ -603,14 +673,12 @@ fn flush_batch_to_dir(
     let mut last_err = None;
 
     for idx in start_roll_index.max(1)..=9999u32 {
-        let file_name = if idx == 1 {
-            format!("telemetry_{date_key}.csv")
-        } else {
-            format!("telemetry_{date_key}_{idx:02}.csv")
-        };
+        let file_name = telemetry_filename(date_key, idx);
         let path = dir.join(file_name);
 
+        let mut existed_before = false;
         if let Ok(meta) = fs::metadata(&path) {
+            existed_before = true;
             let existing_len = meta.len();
             if exceeds_roll_limit(existing_len, data.len(), max_bytes, header_len) {
                 continue;
@@ -623,7 +691,9 @@ fn flush_batch_to_dir(
                         last_err = Some(e);
                         continue;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        existed_before = false;
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -631,17 +701,28 @@ fn flush_batch_to_dir(
 
         match open_append_shared(&path) {
             Ok(mut file) => {
-                let actual_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let actual_len = file.metadata()?.len();
                 if exceeds_roll_limit(actual_len, data.len(), max_bytes, header_len) {
                     drop(file);
                     continue;
                 }
+                let is_brand_new = !existed_before || actual_len == 0;
                 if actual_len == 0 {
                     file.write_all(header_bytes)?;
                     file.write_all(b"\n")?;
                 }
                 file.write_all(data)?;
                 file.flush()?;
+                if is_brand_new {
+                    if let Err(err) = reset_new_file_times(&file) {
+                        if is_debug_logging_enabled() {
+                            eprintln!(
+                                "[TelemetryLogger] Failed to reset file times for {}: {err}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
                 drop(file);
                 return Ok(idx);
             }
@@ -684,6 +765,7 @@ struct LoggerWorker {
     active_date: String,
     roll_index: u32,
     last_flush: Instant,
+    last_cleanup: Instant,
     last_error_log: Option<Instant>,
     shutdown_requested: Arc<AtomicBool>,
     worker_alive: Arc<AtomicBool>,
@@ -699,6 +781,29 @@ impl LoggerWorker {
 
     fn flush_interval(&self) -> Duration {
         Duration::from_secs(self.cfg.flush_interval_secs)
+    }
+
+    fn current_active_path(&self) -> Option<PathBuf> {
+        if self.active_date.is_empty() {
+            None
+        } else {
+            Some(
+                self.log_dir
+                    .join(telemetry_filename(&self.active_date, self.roll_index)),
+            )
+        }
+    }
+
+    fn run_cleanup_now(&mut self) {
+        let active = self.current_active_path();
+        cleanup_old_logs(&self.log_dir, self.cfg.retention_days, active.as_deref());
+        self.last_cleanup = Instant::now();
+    }
+
+    fn maybe_run_periodic_cleanup(&mut self) {
+        if self.last_cleanup.elapsed() >= CLEANUP_INTERVAL {
+            self.run_cleanup_now();
+        }
     }
 
     fn report_io_error(&mut self, context: &str, err: &std::io::Error) {
@@ -802,7 +907,7 @@ impl LoggerWorker {
             }
             self.active_date = date_key.clone();
             self.roll_index = 1;
-            cleanup_old_logs(&self.log_dir, self.cfg.retention_days);
+            self.run_cleanup_now();
         }
 
         self.line_scratch.clear();
@@ -820,6 +925,7 @@ impl LoggerWorker {
     }
 
     fn handle_update_config(&mut self, new_cfg: LoggingConfig) {
+        let mut should_cleanup = new_cfg.retention_days != self.cfg.retention_days;
         if new_cfg.directory.trim() != self.cfg.directory.trim() {
             let new_dir = resolve_log_dir(&new_cfg.directory);
             if new_dir != self.log_dir {
@@ -828,7 +934,7 @@ impl LoggerWorker {
                 self.roll_index = 1;
                 update_dir_lock(&self.active_dir, &new_dir);
                 set_global_active_log_dir(&new_dir);
-                cleanup_old_logs(&self.log_dir, new_cfg.retention_days);
+                should_cleanup = true;
             }
         }
 
@@ -837,6 +943,10 @@ impl LoggerWorker {
         }
 
         self.cfg = new_cfg;
+
+        if should_cleanup {
+            self.run_cleanup_now();
+        }
     }
 
     fn drain_remaining_and_flush(&mut self, rx: &mpsc::Receiver<LogCommand>) {
@@ -860,12 +970,13 @@ impl LoggerWorker {
             flush_state: self.flush_state.clone(),
         };
 
-        cleanup_old_logs(&self.log_dir, self.cfg.retention_days);
+        self.run_cleanup_now();
 
         loop {
             if !self.ram_buf.is_empty() && self.last_flush.elapsed() >= self.flush_interval() {
                 self.flush_batch();
             }
+            self.maybe_run_periodic_cleanup();
 
             if self.shutdown_requested.load(Ordering::Acquire) {
                 self.drain_remaining_and_flush(&rx);
@@ -873,13 +984,17 @@ impl LoggerWorker {
             }
 
             let cmd = if !self.ram_buf.is_empty() {
-                let remaining = self
+                let flush_rem = self
                     .flush_interval()
                     .saturating_sub(self.last_flush.elapsed());
-                match rx.recv_timeout(remaining) {
+                let cleanup_rem = CLEANUP_INTERVAL.saturating_sub(self.last_cleanup.elapsed());
+                match rx.recv_timeout(flush_rem.min(cleanup_rem)) {
                     Ok(cmd) => cmd,
                     Err(RecvTimeoutError::Timeout) => {
-                        self.flush_batch();
+                        if self.last_flush.elapsed() >= self.flush_interval() {
+                            self.flush_batch();
+                        }
+                        self.maybe_run_periodic_cleanup();
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => {
@@ -888,9 +1003,14 @@ impl LoggerWorker {
                     }
                 }
             } else {
-                match rx.recv() {
+                let cleanup_rem = CLEANUP_INTERVAL.saturating_sub(self.last_cleanup.elapsed());
+                match rx.recv_timeout(cleanup_rem) {
                     Ok(cmd) => cmd,
-                    Err(_) => {
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.maybe_run_periodic_cleanup();
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
                         self.flush_batch();
                         break;
                     }
@@ -947,6 +1067,7 @@ impl TelemetryLogger {
             active_date: String::new(),
             roll_index: 1,
             last_flush: Instant::now(),
+            last_cleanup: Instant::now(),
             last_error_log: None,
             shutdown_requested: shutdown_requested.clone(),
             worker_alive: worker_alive.clone(),
@@ -1191,9 +1312,19 @@ mod tests {
             interval_secs: 2,
             flush_interval_secs: 10,
             max_file_size_mb: 10,
-            retention_days: 14,
+            retention_days: 1,
             directory: dir.to_string_lossy().into_owned(),
         }
+    }
+
+    fn set_test_file_times(file: &File, created: SystemTime, modified: SystemTime) {
+        let mut times = FileTimes::new().set_modified(modified);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTimesExt;
+            times = times.set_created(created);
+        }
+        file.set_times(times).expect("set test file times");
     }
 
     fn make_sample_record(epoch_s: u64) -> TelemetryLogRecord {
@@ -1638,14 +1769,16 @@ mod tests {
         fs::write(&config_file, b"poll_interval_ms = 1000\n").unwrap();
         fs::write(&snapshot_file, CSV_HEADER.as_bytes()).unwrap();
         if let Ok(f) = OpenOptions::new().write(true).open(&snapshot_file) {
-            let _ = f.set_modified(now - Duration::from_secs(30 * 86_400));
+            let old_snap = now - Duration::from_secs(30 * 86_400);
+            set_test_file_times(&f, old_snap, old_snap);
         }
 
         let expired_a = dir_guard.path.join("telemetry_2020-01-01.csv");
         let expired_b = dir_guard.path.join("telemetry_2020-01-02.csv");
         for path in [&expired_a, &expired_b] {
             let f = File::create(path).unwrap();
-            let _ = f.set_modified(now - Duration::from_secs(20 * 86_400));
+            let old = now - Duration::from_secs(20 * 86_400);
+            set_test_file_times(&f, old, old);
         }
 
         // Tạo 65 file còn hạn với timestamp tăng dần để kiểm tra giữ đúng 60 file mới nhất
@@ -1655,10 +1788,11 @@ mod tests {
                 .join(format!("telemetry_2026-11-28_{idx:02}.csv"));
             let f = File::create(&p).unwrap();
             let age = Duration::from_secs((65 - idx) * 60);
-            let _ = f.set_modified(now - age);
+            let ts = now - age;
+            set_test_file_times(&f, ts, ts);
         }
 
-        cleanup_old_logs(&dir_guard.path, 14);
+        cleanup_old_logs(&dir_guard.path, 14, None);
 
         assert!(config_file.exists());
         assert!(snapshot_file.exists());
@@ -1686,6 +1820,132 @@ mod tests {
                 .join(format!("telemetry_2026-11-28_{idx:02}.csv"))
                 .exists());
         }
+    }
+
+    #[test]
+    fn test_cleanup_uses_creation_time_24h() {
+        let dir_guard = TestDirGuard::new("cleanup_24h_created");
+        let now = SystemTime::now();
+
+        let file_a = dir_guard.path.join("telemetry_2026-11-28.csv");
+        let fa = File::create(&file_a).unwrap();
+        set_test_file_times(
+            &fa,
+            now - Duration::from_secs(25 * 3600),
+            now - Duration::from_secs(3600),
+        );
+        drop(fa);
+
+        let file_b = dir_guard.path.join("telemetry_2026-11-29.csv");
+        let fb = File::create(&file_b).unwrap();
+        let ts_b = now - Duration::from_secs(23 * 3600);
+        set_test_file_times(&fb, ts_b, ts_b);
+        drop(fb);
+
+        cleanup_old_logs(&dir_guard.path, 1, None);
+
+        assert!(!file_a.exists(), "file created 25h ago must be deleted");
+        assert!(file_b.exists(), "file created 23h ago must be kept");
+    }
+
+    #[test]
+    fn test_cleanup_protects_active_file() {
+        let dir_guard = TestDirGuard::new("cleanup_active");
+        let now = SystemTime::now();
+
+        let active_path = dir_guard.path.join("telemetry_2026-11-28.csv");
+        let f_active = File::create(&active_path).unwrap();
+        let old = now - Duration::from_secs(25 * 3600);
+        set_test_file_times(&f_active, old, old);
+        drop(f_active);
+
+        let other_old = dir_guard.path.join("telemetry_2026-11-27.csv");
+        let f_other = File::create(&other_old).unwrap();
+        set_test_file_times(&f_other, old, old);
+        drop(f_other);
+
+        // Kiểm tra bảo vệ cả khi quét theo tuổi lẫn khi vượt ngưỡng MAX_TELEMETRY_LOG_FILES
+        cleanup_old_logs(&dir_guard.path, 1, Some(&active_path));
+        assert!(
+            active_path.exists(),
+            "active file must be protected during age sweep"
+        );
+        assert!(!other_old.exists(), "inactive old file must be deleted");
+
+        for idx in 1..=65u64 {
+            let p = dir_guard
+                .path
+                .join(format!("telemetry_2026-11-29_{idx:02}.csv"));
+            let f = File::create(&p).unwrap();
+            let ts = now - Duration::from_secs((70 - idx) * 60);
+            set_test_file_times(&f, ts, ts);
+        }
+
+        cleanup_old_logs(&dir_guard.path, 1, Some(&active_path));
+        assert!(
+            active_path.exists(),
+            "active file must remain protected during MAX_TELEMETRY_LOG_FILES trim"
+        );
+    }
+
+    #[test]
+    fn test_cleanup_skips_locked_old_file() {
+        let dir_guard = TestDirGuard::new("cleanup_locked");
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(25 * 3600);
+
+        let file_a = dir_guard.path.join("telemetry_2026-11-27.csv");
+        let fa = File::create(&file_a).unwrap();
+        set_test_file_times(&fa, old, old);
+        drop(fa);
+
+        let file_b = dir_guard.path.join("telemetry_2026-11-28.csv");
+        let fb = File::create(&file_b).unwrap();
+        set_test_file_times(&fb, old, old);
+        drop(fb);
+
+        let lock_a = open_exclusive(&file_a).expect("lock old file_a exclusively");
+
+        cleanup_old_logs(&dir_guard.path, 1, None);
+
+        assert!(file_a.exists(), "locked old file_a should remain on disk");
+        assert!(
+            !file_b.exists(),
+            "unlocked old file_b must be deleted cleanly"
+        );
+
+        drop(lock_a);
+    }
+
+    #[test]
+    fn test_new_file_resets_creation_time_against_tunneling() {
+        let dir_guard = TestDirGuard::new("ntfs_tunneling");
+        let date_key = "2026-11-29";
+        let target_path = dir_guard.path.join(format!("telemetry_{date_key}.csv"));
+
+        let now = SystemTime::now();
+        let old_ts = now - Duration::from_secs(48 * 3600);
+        let old_file = File::create(&target_path).unwrap();
+        set_test_file_times(&old_file, old_ts, old_ts);
+        drop(old_file);
+
+        fs::remove_file(&target_path).expect("remove old file before recreate");
+
+        let sample_row = b"2026-11-29,01:00:00,68,61,44,42.5,58.3,3950,1890,62,58,3420,3280,ActiveCurve,1,NormalUnlocked,0,25,1795804500\n";
+        let used_idx = flush_batch_to_dir(&dir_guard.path, date_key, 1, 10 * 1024 * 1024, sample_row)
+            .expect("flush_batch_to_dir recreate same path");
+        assert_eq!(used_idx, 1);
+
+        let meta = fs::metadata(&target_path).expect("metadata of recreated file");
+        let created = meta.created().expect("creation time");
+        let after = SystemTime::now();
+        let delta = after.duration_since(created).unwrap_or_else(|_| {
+            created.duration_since(after).unwrap_or(Duration::ZERO)
+        });
+        assert!(
+            delta <= Duration::from_secs(5),
+            "created time must be reset to now against NTFS tunneling (delta={delta:?})"
+        );
     }
 
     #[test]

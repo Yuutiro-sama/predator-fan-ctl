@@ -142,7 +142,7 @@ const fn default_logging_max_file_size_mb() -> u32 {
 }
 
 const fn default_logging_retention_days() -> u32 {
-    14
+    1
 }
 
 /// Cấu hình ghi log lịch sử telemetry định kỳ ra file CSV.
@@ -589,7 +589,7 @@ backend = "ec"
         assert_eq!(default_cfg.logging.interval_secs, 2);
         assert_eq!(default_cfg.logging.flush_interval_secs, 10);
         assert_eq!(default_cfg.logging.max_file_size_mb, 10);
-        assert_eq!(default_cfg.logging.retention_days, 14);
+        assert_eq!(default_cfg.logging.retention_days, 1);
         assert_eq!(default_cfg.logging.directory, "");
 
         let legacy_toml = r#"
