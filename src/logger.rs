@@ -28,7 +28,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 use crate::config::LoggingConfig;
-use crate::telemetry::TelemetrySample;
+use crate::telemetry::{TelemetrySample, TelemetrySnapshotMeta};
 
 /// Header CSV chuẩn RFC 4180 gồm 19 cột ASCII (tách `date`, `time` và chuyển `epoch_s` xuống cột cuối).
 pub const CSV_HEADER: &str = "date,time,cpu_temp_c,gpu_temp_c,sys_temp_c,cpu_power_w,gpu_power_w,cpu_mhz,gpu_mhz,cpu_fan_pct,gpu_fan_pct,cpu_fan_rpm,gpu_fan_rpm,fan_profile,gov_enabled,gov_phase,gov_cap_mhz,gov_epp,epoch_s";
@@ -1189,10 +1189,10 @@ impl TelemetryLogger {
         }
     }
 
-    /// Xuất nhanh ring buffer lịch sử 1 giờ ra file `snapshot_YYYY-MM-DD_HHMMSS.csv`.
-    pub fn export_history_snapshot(
+    /// Xuất nhanh ring buffer lịch sử 1 giờ kèm metadata thực tế ra file `snapshot_YYYY-MM-DD_HHMMSS.csv`.
+    pub fn export_history_snapshot_with_meta(
         log_dir: &Path,
-        samples: &[TelemetrySample],
+        entries: &[(TelemetrySample, TelemetrySnapshotMeta)],
     ) -> std::io::Result<PathBuf> {
         fs::create_dir_all(log_dir)?;
 
@@ -1224,11 +1224,18 @@ impl TelemetryLogger {
         writer.write_all(CSV_HEADER.as_bytes())?;
         writer.write_all(b"\n")?;
 
-        let newest_rel_ts = samples.iter().map(|s| s.timestamp_secs).max().unwrap_or(0);
+        let newest_rel_ts = entries
+            .iter()
+            .map(|(s, _)| s.timestamp_secs)
+            .max()
+            .unwrap_or(0);
         let mut line_buf = String::with_capacity(160);
-        for sample in samples {
-            let age_secs = newest_rel_ts.saturating_sub(sample.timestamp_secs);
-            let sample_epoch = now_epoch.saturating_sub(age_secs);
+        for (sample, meta) in entries {
+            let sample_epoch = if meta.epoch_s > 0 {
+                meta.epoch_s as u64
+            } else {
+                now_epoch.saturating_sub(newest_rel_ts.saturating_sub(sample.timestamp_secs))
+            };
             let dt = LocalDateTime::from_epoch_secs(sample_epoch);
             let date_str = dt.date_key();
             let time_str = dt.time_str();
@@ -1244,13 +1251,13 @@ impl TelemetryLogger {
                 gpu_mhz: sample.gpu_mhz,
                 cpu_fan_pct: sample.cpu_fan_pct,
                 gpu_fan_pct: sample.gpu_fan_pct,
-                cpu_fan_rpm: 0,
-                gpu_fan_rpm: 0,
-                fan_profile: "HistorySnapshot",
-                gov_enabled: false,
-                gov_phase: "N/A",
-                gov_cap_mhz: 0,
-                gov_epp: 0,
+                cpu_fan_rpm: meta.cpu_fan_rpm,
+                gpu_fan_rpm: meta.gpu_fan_rpm,
+                fan_profile: meta.fan_profile_str(),
+                gov_enabled: meta.is_gov_enabled(),
+                gov_phase: meta.gov_phase_str(),
+                gov_cap_mhz: meta.gov_cap_mhz as u32,
+                gov_epp: meta.gov_epp,
             };
 
             line_buf.clear();
@@ -1261,6 +1268,18 @@ impl TelemetryLogger {
 
         writer.flush()?;
         Ok(target_path)
+    }
+
+    /// Xuất nhanh ring buffer lịch sử 1 giờ ra file `snapshot_YYYY-MM-DD_HHMMSS.csv`.
+    pub fn export_history_snapshot(
+        log_dir: &Path,
+        samples: &[TelemetrySample],
+    ) -> std::io::Result<PathBuf> {
+        let entries: Vec<(TelemetrySample, TelemetrySnapshotMeta)> = samples
+            .iter()
+            .map(|sample| (*sample, TelemetrySnapshotMeta::default()))
+            .collect();
+        Self::export_history_snapshot_with_meta(log_dir, &entries)
     }
 }
 
@@ -2024,6 +2043,128 @@ mod tests {
         assert_eq!(cols1[13], "HistorySnapshot");
         assert_eq!(cols1[14], "0");
         assert_eq!(cols1[15], "N/A");
+    }
+
+    #[test]
+    fn test_export_history_snapshot_with_meta_real_fields() {
+        let dir_guard = TestDirGuard::new("snapshot_meta_real");
+        let base_sample = TelemetrySample {
+            timestamp_secs: 10,
+            cpu_temp: 68,
+            gpu_temp: 59,
+            system_temp: 44,
+            cpu_fan_pct: 62,
+            gpu_fan_pct: 48,
+            cpu_power_dw: 452,
+            gpu_power_dw: 315,
+            cpu_mhz: 3800,
+            gpu_mhz: 1850,
+        };
+        let entries = vec![
+            (
+                base_sample,
+                TelemetrySnapshotMeta::from_ids(1796057512, 4500, 2800, 1, true, 3, 3800, 65),
+            ),
+            (
+                TelemetrySample {
+                    timestamp_secs: 12,
+                    cpu_temp: 70,
+                    ..base_sample
+                },
+                TelemetrySnapshotMeta::from_ids(1796057514, 4500, 2800, 1, true, 3, 3800, 65),
+            ),
+            (
+                TelemetrySample {
+                    timestamp_secs: 15,
+                    cpu_temp: 72,
+                    ..base_sample
+                },
+                TelemetrySnapshotMeta::from_ids(1796057517, 4500, 2800, 1, true, 3, 3800, 65),
+            ),
+        ];
+
+        let out_path =
+            TelemetryLogger::export_history_snapshot_with_meta(&dir_guard.path, &entries)
+                .expect("export snapshot with meta");
+        let file_name = out_path.file_name().unwrap().to_string_lossy();
+        assert!(file_name.starts_with("snapshot_"));
+        assert!(file_name.ends_with(".csv"));
+
+        let content = fs::read_to_string(&out_path).expect("read snapshot with meta");
+        assert!(!content.contains("HistorySnapshot"));
+        assert!(!content.contains("N/A"));
+
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], CSV_HEADER);
+
+        let expected_epochs = ["1796057512", "1796057514", "1796057517"];
+        for (idx, line) in lines[1..].iter().enumerate() {
+            let cols: Vec<&str> = line.split(',').collect();
+            assert_eq!(cols.len(), 19);
+            assert_eq!(cols[0].len(), 10);
+            assert_eq!(cols[1].len(), 8);
+            assert_eq!(cols[11], "4500");
+            assert_eq!(cols[12], "2800");
+            assert_eq!(cols[13], "ActiveCurve");
+            assert_eq!(cols[14], "1");
+            assert_eq!(cols[15], "CappedCooling");
+            assert_eq!(cols[16], "3800");
+            assert_eq!(cols[17], "65");
+            assert_eq!(cols[18], expected_epochs[idx]);
+        }
+    }
+
+    #[test]
+    fn test_export_history_snapshot_default_meta_compat() {
+        let dir_guard = TestDirGuard::new("snapshot_default_compat");
+        let samples = vec![
+            TelemetrySample {
+                timestamp_secs: 100,
+                cpu_temp: 50,
+                gpu_temp: 45,
+                system_temp: 38,
+                cpu_fan_pct: 35,
+                gpu_fan_pct: 30,
+                cpu_power_dw: 250,
+                gpu_power_dw: 150,
+                cpu_mhz: 3200,
+                gpu_mhz: 1200,
+            },
+            TelemetrySample {
+                timestamp_secs: 105,
+                cpu_temp: 52,
+                gpu_temp: 47,
+                system_temp: 39,
+                cpu_fan_pct: 38,
+                gpu_fan_pct: 32,
+                cpu_power_dw: 265,
+                gpu_power_dw: 165,
+                cpu_mhz: 3400,
+                gpu_mhz: 1350,
+            },
+        ];
+
+        let out_path = TelemetryLogger::export_history_snapshot(&dir_guard.path, &samples)
+            .expect("export default compat snapshot");
+        let content = fs::read_to_string(&out_path).expect("read default compat snapshot");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], CSV_HEADER);
+
+        for line in &lines[1..] {
+            let cols: Vec<&str> = line.split(',').collect();
+            assert_eq!(cols.len(), 19);
+            assert_eq!(cols[11], "0");
+            assert_eq!(cols[12], "0");
+            assert_eq!(cols[13], "HistorySnapshot");
+            assert_eq!(cols[14], "0");
+            assert_eq!(cols[15], "N/A");
+            assert_eq!(cols[16], "0");
+            assert_eq!(cols[17], "0");
+            let epoch: u64 = cols[18].parse().expect("valid fallback epoch");
+            assert!(epoch > 0);
+        }
     }
 
     #[test]

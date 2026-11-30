@@ -35,6 +35,11 @@ use predator_fan_ctl::governor::{ThermalCapPhase, ThermalGovernor};
 use predator_fan_ctl::logger::{current_epoch_secs, TelemetryLogRecord, TelemetryLogger};
 use predator_fan_ctl::scm::ServiceGuard;
 use predator_fan_ctl::sensor::SystemTelemetryReader;
+use predator_fan_ctl::telemetry::{
+    TelemetrySample, TelemetrySnapshotMeta, FAN_PROFILE_ACTIVE_CURVE, FAN_PROFILE_SILENT,
+    FAN_PROFILE_TURBO_MAX, GOV_PHASE_CAPPED_COOLING, GOV_PHASE_DISABLED,
+    GOV_PHASE_NORMAL_UNLOCKED,
+};
 use predator_fan_ctl::tray::{FanProfile, TrayCommand, TrayHandle, TrayManager};
 
 /// Cờ báo hiệu yêu cầu dừng toàn hệ thống
@@ -101,6 +106,73 @@ fn build_telemetry_log_record(
         gov_cap_mhz,
         gov_epp: current_epp.min(255) as u8,
     }
+}
+
+/// Đóng gói số đo cảm biến thô thành `TelemetrySample` với kẹp ngưỡng an toàn.
+#[allow(clippy::too_many_arguments)]
+fn build_telemetry_sample(
+    timestamp_secs: u64,
+    cpu_temp: u32,
+    gpu_temp: u32,
+    sys_temp: u32,
+    cpu_fan_pct: u8,
+    gpu_fan_pct: u8,
+    cpu_power_dw: u16,
+    gpu_power_dw: u16,
+    cpu_mhz: u16,
+    gpu_mhz: u16,
+) -> TelemetrySample {
+    TelemetrySample {
+        timestamp_secs,
+        cpu_temp: cpu_temp.min(u8::MAX as u32) as u8,
+        gpu_temp: gpu_temp.min(u8::MAX as u32) as u8,
+        system_temp: sys_temp.min(u8::MAX as u32) as u8,
+        cpu_fan_pct,
+        gpu_fan_pct,
+        cpu_power_dw,
+        gpu_power_dw,
+        cpu_mhz,
+        gpu_mhz,
+    }
+}
+
+/// Đóng gói trạng thái Fan Profile & Thermal Governor thành `TelemetrySnapshotMeta` (16 bytes).
+#[allow(clippy::too_many_arguments)]
+fn build_snapshot_meta(
+    epoch_s: u64,
+    cpu_rpm: u32,
+    gpu_rpm: u32,
+    profile: FanProfile,
+    gov_enabled: bool,
+    phase: ThermalCapPhase,
+    current_cap_mhz: u32,
+    current_epp: u32,
+) -> TelemetrySnapshotMeta {
+    let fan_profile_id = match profile {
+        FanProfile::ActiveCurve => FAN_PROFILE_ACTIVE_CURVE,
+        FanProfile::Turbo => FAN_PROFILE_TURBO_MAX,
+        FanProfile::Silent => FAN_PROFILE_SILENT,
+    };
+
+    let (gov_phase_id, gov_cap_mhz) = if !gov_enabled {
+        (GOV_PHASE_DISABLED, 0)
+    } else {
+        match phase {
+            ThermalCapPhase::CappedCooling => (GOV_PHASE_CAPPED_COOLING, current_cap_mhz),
+            ThermalCapPhase::NormalUnlocked => (GOV_PHASE_NORMAL_UNLOCKED, 0),
+        }
+    };
+
+    TelemetrySnapshotMeta::from_ids(
+        epoch_s,
+        cpu_rpm,
+        gpu_rpm,
+        fan_profile_id,
+        gov_enabled,
+        gov_phase_id,
+        gov_cap_mhz,
+        current_epp,
+    )
 }
 
 /// Áp dụng chuyển đổi Scenario Mode qua backend, đồng bộ trạng thái UI & thông báo BIOS từ chối (nếu có).
@@ -461,6 +533,7 @@ fn main() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
+        let worker_start = Instant::now();
 
         // Khởi tạo Backend phần cứng bên trong Worker Thread
         let mut backend = init_fan_backend(&worker_config);
@@ -503,14 +576,8 @@ fn main() {
         );
         worker_tray_handle.update_system_temp(init_sys_t);
         worker_tray_handle.update_status_tooltip();
-        if let Ok(mut hist) = worker_telemetry.try_lock() {
-            hist.push(
-                init_cpu_t as u8, init_gpu_t as u8, init_sys_t as u8, last_cpu_speed, last_gpu_speed,
-                init_cpu_power, init_gpu_power, init_cpu_mhz, init_gpu_mhz,
-            );
-        }
 
-        // Khởi tạo 2-Phase Dynamic Thermal Governor (Khóa trần có điều kiện & Tự động xả xung khi mát)
+        // Khởi tạo 2-Phase Dynamic Thermal Governor trước khi ghi mẫu #0 để snapshot đầu tiên có đủ siêu dữ liệu Governor
         let mut governor = ThermalGovernor::new((&worker_config.thermal_governor).into());
         worker_tray_handle.update_governor_status(
             governor.config.enabled,
@@ -521,6 +588,34 @@ fn main() {
         println!("[GOVERNOR] Initialized 2-Phase Dynamic Thermal Governor (Target: {}°C, Cap: {} MHz, Enabled: {})",
             governor.config.target_temp, governor.resolve_cap_mhz(), governor.config.enabled);
 
+        let init_epoch_s = current_epoch_secs();
+        let init_profile = worker_tray_handle.get_profile();
+        if let Ok(mut hist) = worker_telemetry.try_lock() {
+            let init_sample = build_telemetry_sample(
+                worker_start.elapsed().as_secs(),
+                init_cpu_t,
+                init_gpu_t,
+                init_sys_t,
+                last_cpu_speed,
+                last_gpu_speed,
+                init_cpu_power,
+                init_gpu_power,
+                init_cpu_mhz,
+                init_gpu_mhz,
+            );
+            let init_meta = build_snapshot_meta(
+                init_epoch_s,
+                init_cpu_rpm,
+                init_gpu_rpm,
+                init_profile,
+                governor.config.enabled,
+                governor.current_phase(),
+                governor.current_cap_mhz,
+                governor.current_epp,
+            );
+            hist.push_with_meta(init_sample, init_meta);
+        }
+
         let mut last_watchdog_refresh = Instant::now();
         let mut last_scenario_sync = Instant::now();
         let mut tick_count: u64 = 0;
@@ -528,7 +623,7 @@ fn main() {
 
         if worker_config.logging.enabled {
             let init_rec = build_telemetry_log_record(
-                current_epoch_secs(),
+                init_epoch_s,
                 init_cpu_t,
                 init_gpu_t,
                 init_sys_t,
@@ -540,7 +635,7 @@ fn main() {
                 last_gpu_speed,
                 init_cpu_rpm,
                 init_gpu_rpm,
-                worker_tray_handle.get_profile(),
+                init_profile,
                 governor.config.enabled,
                 governor.current_phase(),
                 governor.current_cap_mhz,
@@ -732,11 +827,31 @@ fn main() {
                 worker_tray_handle.update_system_temp(system_temp);
 
                 // Cập nhật bộ đệm lịch sử Telemetry (Zero-Allocation micro-lock)
+                let epoch_s = current_epoch_secs();
                 if let Ok(mut hist) = worker_telemetry.try_lock() {
-                    hist.push(
-                        cpu_temp as u8, gpu_temp as u8, system_temp as u8, target_cpu_speed, target_gpu_speed,
-                        cpu_power, gpu_power, cpu_mhz, gpu_mhz,
+                    let sample = build_telemetry_sample(
+                        worker_start.elapsed().as_secs(),
+                        cpu_temp,
+                        gpu_temp,
+                        system_temp,
+                        target_cpu_speed,
+                        target_gpu_speed,
+                        cpu_power,
+                        gpu_power,
+                        cpu_mhz,
+                        gpu_mhz,
                     );
+                    let meta = build_snapshot_meta(
+                        epoch_s,
+                        cpu_rpm,
+                        gpu_rpm,
+                        active_profile,
+                        governor.config.enabled,
+                        governor.current_phase(),
+                        governor.current_cap_mhz,
+                        governor.current_epp,
+                    );
+                    hist.push_with_meta(sample, meta);
                 }
 
                 // Cập nhật tooltip khay hệ thống hiển thị: "[Mode] CPU: XX°C XX.XW X.XXGHz | GPU: XX°C XX.XW X.XXGHz (| Sys: ZZ°C)"
@@ -746,7 +861,7 @@ fn main() {
                     let interval = worker_config.logging.interval_secs.max(1);
                     if log_tick_counter.is_multiple_of(interval) {
                         let rec = build_telemetry_log_record(
-                            current_epoch_secs(),
+                            epoch_s,
                             cpu_temp,
                             gpu_temp,
                             system_temp,
@@ -998,5 +1113,62 @@ mod tests {
         assert_eq!(clamped.cpu_fan_rpm, u16::MAX);
         assert_eq!(clamped.gpu_fan_rpm, u16::MAX);
         assert_eq!(clamped.gov_epp, 255);
+    }
+
+    #[test]
+    fn test_build_snapshot_meta_profiles_phases_and_clamping() {
+        let unlocked = build_snapshot_meta(
+            1_795_804_500,
+            3420,
+            3280,
+            FanProfile::ActiveCurve,
+            true,
+            ThermalCapPhase::NormalUnlocked,
+            3800,
+            25,
+        );
+        assert_eq!(unlocked.epoch_s, 1_795_804_500);
+        assert_eq!(unlocked.cpu_fan_rpm, 3420);
+        assert_eq!(unlocked.gpu_fan_rpm, 3280);
+        assert_eq!(unlocked.fan_profile_id, FAN_PROFILE_ACTIVE_CURVE);
+        assert!(unlocked.is_gov_enabled());
+        assert_eq!(unlocked.gov_phase_id, GOV_PHASE_NORMAL_UNLOCKED);
+        assert_eq!(unlocked.gov_cap_mhz, 0);
+        assert_eq!(unlocked.gov_epp, 25);
+
+        let capped = build_snapshot_meta(
+            1_795_804_502,
+            5400,
+            5200,
+            FanProfile::Turbo,
+            true,
+            ThermalCapPhase::CappedCooling,
+            3800,
+            65,
+        );
+        assert_eq!(capped.fan_profile_id, FAN_PROFILE_TURBO_MAX);
+        assert!(capped.is_gov_enabled());
+        assert_eq!(capped.gov_phase_id, GOV_PHASE_CAPPED_COOLING);
+        assert_eq!(capped.gov_cap_mhz, 3800);
+        assert_eq!(capped.gov_epp, 65);
+
+        let disabled = build_snapshot_meta(
+            u64::MAX,
+            70_000,
+            80_000,
+            FanProfile::Silent,
+            false,
+            ThermalCapPhase::CappedCooling,
+            3600,
+            300,
+        );
+        assert_eq!(disabled.epoch_s, u32::MAX);
+        assert_eq!(disabled.cpu_fan_rpm, u16::MAX);
+        assert_eq!(disabled.gpu_fan_rpm, u16::MAX);
+        assert_eq!(disabled.fan_profile_id, FAN_PROFILE_SILENT);
+        assert!(!disabled.is_gov_enabled());
+        assert_eq!(disabled.gov_phase_id, GOV_PHASE_DISABLED);
+        assert_eq!(disabled.gov_cap_mhz, 0);
+        assert_eq!(disabled.gov_epp, 255);
     }
 }

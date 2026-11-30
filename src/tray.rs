@@ -797,21 +797,24 @@ fn handle_open_log_dir() {
     }
 }
 
-/// Trích xuất bản sao dữ liệu telemetry theo thứ tự thời gian, đảm bảo không panic khi mutex bận hoặc poisoned.
-fn collect_telemetry_samples(
+/// Trích xuất bản sao snapshot telemetry + siêu dữ liệu theo thứ tự thời gian, đảm bảo không panic khi mutex bận hoặc poisoned.
+fn collect_telemetry_snapshots(
     telemetry: &std::sync::Mutex<crate::telemetry::TelemetryHistory>,
-) -> Vec<crate::telemetry::TelemetrySample> {
+) -> Vec<(
+    crate::telemetry::TelemetrySample,
+    crate::telemetry::TelemetrySnapshotMeta,
+)> {
     match telemetry.try_lock() {
-        Ok(hist) => hist.iter_chronological(),
+        Ok(hist) => hist.snapshot_with_meta(),
         Err(std::sync::TryLockError::Poisoned(poisoned)) => {
             eprintln!("[TRAY] Canh bao: TelemetryHistory mutex bi poisoned, dang phuc hoi du lieu.");
-            poisoned.into_inner().iter_chronological()
+            poisoned.into_inner().snapshot_with_meta()
         }
         Err(std::sync::TryLockError::WouldBlock) => {
             eprintln!("[TRAY] Canh bao: TelemetryHistory dang bi khoa tam thoi, thu khoa lai.");
             match telemetry.lock() {
-                Ok(hist) => hist.iter_chronological(),
-                Err(poisoned) => poisoned.into_inner().iter_chronological(),
+                Ok(hist) => hist.snapshot_with_meta(),
+                Err(poisoned) => poisoned.into_inner().snapshot_with_meta(),
             }
         }
     }
@@ -819,9 +822,9 @@ fn collect_telemetry_samples(
 
 /// Xuất nhanh lịch sử telemetry (tối đa 1 giờ) ra file CSV snapshot và mở Explorer chọn file vừa tạo.
 fn handle_export_csv_1h(telemetry: &Arc<std::sync::Mutex<crate::telemetry::TelemetryHistory>>) {
-    let samples = collect_telemetry_samples(telemetry);
+    let entries = collect_telemetry_snapshots(telemetry);
     let dir = crate::logger::current_log_dir();
-    match crate::logger::TelemetryLogger::export_history_snapshot(&dir, &samples) {
+    match crate::logger::TelemetryLogger::export_history_snapshot_with_meta(&dir, &entries) {
         Ok(csv_path) => {
             if let Err(e) = std::process::Command::new("explorer.exe")
                 .arg(format!("/select,{}", csv_path.display()))
@@ -1361,16 +1364,43 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_telemetry_samples_non_panicking() {
+    fn test_collect_telemetry_snapshots_non_panicking() {
         let telemetry = Arc::new(std::sync::Mutex::new(crate::telemetry::TelemetryHistory::new()));
         {
             let mut guard = telemetry.lock().unwrap();
-            guard.push_with_timestamp(10, 62, 55, 42, 50, 48, 350, 180, 3800, 1950);
+            let sample = crate::telemetry::TelemetrySample {
+                timestamp_secs: 10,
+                cpu_temp: 62,
+                gpu_temp: 55,
+                system_temp: 42,
+                cpu_fan_pct: 50,
+                gpu_fan_pct: 48,
+                cpu_power_dw: 350,
+                gpu_power_dw: 180,
+                cpu_mhz: 3800,
+                gpu_mhz: 1950,
+            };
+            let meta = crate::telemetry::TelemetrySnapshotMeta::from_ids(
+                1_795_804_500,
+                3400,
+                3200,
+                crate::telemetry::FAN_PROFILE_ACTIVE_CURVE,
+                true,
+                crate::telemetry::GOV_PHASE_NORMAL_UNLOCKED,
+                0,
+                25,
+            );
+            guard.push_with_meta(sample, meta);
         }
 
-        let samples = collect_telemetry_samples(&telemetry);
-        assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0].cpu_temp, 62);
+        let snapshots = collect_telemetry_snapshots(&telemetry);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].0.cpu_temp, 62);
+        assert_eq!(snapshots[0].1.cpu_fan_rpm, 3400);
+        assert_eq!(
+            snapshots[0].1.fan_profile_id,
+            crate::telemetry::FAN_PROFILE_ACTIVE_CURVE
+        );
 
         // Mô phỏng mutex bị poisoned để xác nhận không panic
         let poisoned_ref = telemetry.clone();
@@ -1380,8 +1410,9 @@ mod tests {
         });
         assert!(handle.join().is_err());
 
-        let recovered = collect_telemetry_samples(&telemetry);
+        let recovered = collect_telemetry_snapshots(&telemetry);
         assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].gpu_temp, 55);
+        assert_eq!(recovered[0].0.gpu_temp, 55);
+        assert_eq!(recovered[0].1.gpu_fan_rpm, 3200);
     }
 }

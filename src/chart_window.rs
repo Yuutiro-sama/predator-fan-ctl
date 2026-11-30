@@ -1259,13 +1259,15 @@ unsafe fn paint_chart(hdc: HDC, width: i32, height: i32, state: &ChartWindowStat
 fn execute_action_button(state: &mut ChartWindowState, btn: ChartActionButton) {
     match btn {
         ChartActionButton::ExportCsv => {
-            let samples = if let Ok(hist) = state.telemetry.lock() {
-                hist.iter_chronological()
+            let entries = if let Ok(hist) = state.telemetry.lock() {
+                hist.snapshot_with_meta()
             } else {
                 Vec::new()
             };
             let log_dir = crate::logger::current_log_dir();
-            match crate::logger::TelemetryLogger::export_history_snapshot(&log_dir, &samples) {
+            match crate::logger::TelemetryLogger::export_history_snapshot_with_meta(
+                &log_dir, &entries,
+            ) {
                 Ok(path) => {
                     let file_name = path
                         .file_name()

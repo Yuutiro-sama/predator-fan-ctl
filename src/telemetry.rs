@@ -79,6 +79,109 @@ impl TelemetrySample {
     }
 }
 
+pub const FAN_PROFILE_UNKNOWN: u8 = 0;
+pub const FAN_PROFILE_ACTIVE_CURVE: u8 = 1;
+pub const FAN_PROFILE_TURBO_MAX: u8 = 2;
+pub const FAN_PROFILE_SILENT: u8 = 3;
+
+pub const GOV_PHASE_NA: u8 = 0;
+pub const GOV_PHASE_DISABLED: u8 = 1;
+pub const GOV_PHASE_NORMAL_UNLOCKED: u8 = 2;
+pub const GOV_PHASE_CAPPED_COOLING: u8 = 3;
+
+/// Siêu dữ liệu bổ sung đi kèm mỗi mẫu telemetry phục vụ snapshot lịch sử (16 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TelemetrySnapshotMeta {
+    pub epoch_s: u32,
+    pub cpu_fan_rpm: u16,
+    pub gpu_fan_rpm: u16,
+    pub gov_cap_mhz: u16,
+    pub fan_profile_id: u8,
+    pub gov_phase_id: u8,
+    pub gov_enabled: u8,
+    pub gov_epp: u8,
+    pub _reserved: u16,
+}
+
+impl TelemetrySnapshotMeta {
+    /// Khởi tạo `TelemetrySnapshotMeta` từ các giá trị số nguyên thô, tự động bão hòa/kẹp giá trị an toàn.
+    pub const fn from_ids(
+        epoch_s: u64,
+        cpu_fan_rpm: u32,
+        gpu_fan_rpm: u32,
+        fan_profile_id: u8,
+        gov_enabled: bool,
+        gov_phase_id: u8,
+        gov_cap_mhz: u32,
+        gov_epp: u32,
+    ) -> Self {
+        let clamped_epoch_s = if epoch_s > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            epoch_s as u32
+        };
+        let clamped_cpu_rpm = if cpu_fan_rpm > u16::MAX as u32 {
+            u16::MAX
+        } else {
+            cpu_fan_rpm as u16
+        };
+        let clamped_gpu_rpm = if gpu_fan_rpm > u16::MAX as u32 {
+            u16::MAX
+        } else {
+            gpu_fan_rpm as u16
+        };
+        let clamped_cap_mhz = if gov_cap_mhz > u16::MAX as u32 {
+            u16::MAX
+        } else {
+            gov_cap_mhz as u16
+        };
+        let clamped_epp = if gov_epp > u8::MAX as u32 {
+            u8::MAX
+        } else {
+            gov_epp as u8
+        };
+
+        Self {
+            epoch_s: clamped_epoch_s,
+            cpu_fan_rpm: clamped_cpu_rpm,
+            gpu_fan_rpm: clamped_gpu_rpm,
+            gov_cap_mhz: clamped_cap_mhz,
+            fan_profile_id,
+            gov_phase_id,
+            gov_enabled: if gov_enabled { 1 } else { 0 },
+            gov_epp: clamped_epp,
+            _reserved: 0,
+        }
+    }
+
+    /// Tên hiển thị của profile quạt tương ứng với `fan_profile_id`.
+    pub fn fan_profile_str(&self) -> &'static str {
+        match self.fan_profile_id {
+            FAN_PROFILE_ACTIVE_CURVE => "ActiveCurve",
+            FAN_PROFILE_TURBO_MAX => "TurboMax",
+            FAN_PROFILE_SILENT => "Silent",
+            _ => "HistorySnapshot",
+        }
+    }
+
+    /// Tên hiển thị của pha điều phối xung nhịp tương ứng với `gov_phase_id`.
+    pub fn gov_phase_str(&self) -> &'static str {
+        match self.gov_phase_id {
+            GOV_PHASE_DISABLED => "Disabled",
+            GOV_PHASE_NORMAL_UNLOCKED => "NormalUnlocked",
+            GOV_PHASE_CAPPED_COOLING => "CappedCooling",
+            _ => "N/A",
+        }
+    }
+
+    /// Kiểm tra bộ điều phối xung nhịp (Governor) có đang bật hay không.
+    #[inline]
+    pub fn is_gov_enabled(&self) -> bool {
+        self.gov_enabled != 0
+    }
+}
+
 /// Thống kê chi tiết dữ liệu nhiệt độ, công suất và xung nhịp trong bộ đệm hiện tại.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct TelemetryStats {
@@ -120,6 +223,8 @@ pub struct TelemetryStats {
 pub struct TelemetryHistory {
     /// Mảng heap cố định 3600 phần tử để đạt zero-allocation khi vận hành.
     buffer: Box<[TelemetrySample; HISTORY_CAPACITY]>,
+    /// Mảng siêu dữ liệu song song cố định 3600 phần tử đồng bộ chỉ số với `buffer`.
+    meta: Box<[TelemetrySnapshotMeta; HISTORY_CAPACITY]>,
     /// Vị trí ghi kế tiếp trong mảng vòng (0..HISTORY_CAPACITY).
     head: usize,
     /// Số lượng mẫu thực tế hiện có trong bộ đệm (0..=HISTORY_CAPACITY).
@@ -129,17 +234,20 @@ pub struct TelemetryHistory {
 }
 
 impl TelemetryHistory {
+    fn alloc_box_array<T: Clone>(val: T) -> Box<[T; HISTORY_CAPACITY]> {
+        let boxed_slice = vec![val; HISTORY_CAPACITY].into_boxed_slice();
+        match boxed_slice.try_into() {
+            Ok(b) => b,
+            Err(_) => unreachable!("vec length matches HISTORY_CAPACITY exactly"),
+        }
+    }
+
     /// Khởi tạo bộ đệm lịch sử với dung lượng cố định 3600 mẫu.
     /// Cấp phát duy nhất 1 lần trên Heap, không tái cấp phát trong quá trình chạy.
     pub fn new() -> Self {
-        let boxed_slice = vec![TelemetrySample::default(); HISTORY_CAPACITY].into_boxed_slice();
-        let buffer: Box<[TelemetrySample; HISTORY_CAPACITY]> = match boxed_slice.try_into() {
-            Ok(b) => b,
-            Err(_) => unreachable!("vec length matches HISTORY_CAPACITY exactly"),
-        };
-
         Self {
-            buffer,
+            buffer: Self::alloc_box_array(TelemetrySample::default()),
+            meta: Self::alloc_box_array(TelemetrySnapshotMeta::default()),
             head: 0,
             len: 0,
             start_instant: Instant::now(),
@@ -176,6 +284,17 @@ impl TelemetryHistory {
         );
     }
 
+    /// Thêm một cặp `(TelemetrySample, TelemetrySnapshotMeta)` vào bộ đệm vòng theo con trỏ `head`.
+    pub fn push_with_meta(&mut self, sample: TelemetrySample, meta: TelemetrySnapshotMeta) {
+        self.buffer[self.head] = sample;
+        self.meta[self.head] = meta;
+
+        self.head = (self.head + 1) % HISTORY_CAPACITY;
+        if self.len < HISTORY_CAPACITY {
+            self.len += 1;
+        }
+    }
+
     /// Thêm một mẫu cảm biến mới với mốc thời gian tùy chọn (hữu ích cho kiểm thử hoặc phục hồi dữ liệu).
     pub fn push_with_timestamp(
         &mut self,
@@ -190,7 +309,7 @@ impl TelemetryHistory {
         cpu_mhz: u16,
         gpu_mhz: u16,
     ) {
-        self.buffer[self.head] = TelemetrySample {
+        let sample = TelemetrySample {
             timestamp_secs,
             cpu_temp,
             gpu_temp,
@@ -202,11 +321,7 @@ impl TelemetryHistory {
             cpu_mhz,
             gpu_mhz,
         };
-
-        self.head = (self.head + 1) % HISTORY_CAPACITY;
-        if self.len < HISTORY_CAPACITY {
-            self.len += 1;
-        }
+        self.push_with_meta(sample, TelemetrySnapshotMeta::default());
     }
 
     /// Trả về số lượng mẫu hiện có trong bộ đệm (0..=3600).
@@ -241,17 +356,21 @@ impl TelemetryHistory {
         }
     }
 
+    fn ring_slices<'a, T>(&self, slice: &'a [T; HISTORY_CAPACITY]) -> (&'a [T], &'a [T]) {
+        if self.len < HISTORY_CAPACITY {
+            (&slice[0..self.len], &[])
+        } else {
+            (&slice[self.head..HISTORY_CAPACITY], &slice[0..self.head])
+        }
+    }
+
     /// Trả về hai lát cắt bộ nhớ (slices) chứa toàn bộ dữ liệu theo thứ tự thời gian từ cũ nhất đến mới nhất.
     ///
     /// Hỗ trợ vẽ biểu đồ hoặc duyệt dữ liệu với chi phí sao chép bằng 0 (Zero-Copy):
     /// - Khi `len < HISTORY_CAPACITY`: `(&buffer[0..len], &[])`
     /// - Khi `len == HISTORY_CAPACITY`: `(&buffer[head..3600], &buffer[0..head])`
     pub fn as_slices(&self) -> (&[TelemetrySample], &[TelemetrySample]) {
-        if self.len < HISTORY_CAPACITY {
-            (&self.buffer[0..self.len], &[])
-        } else {
-            (&self.buffer[self.head..HISTORY_CAPACITY], &self.buffer[0..self.head])
-        }
+        self.ring_slices(&self.buffer)
     }
 
     /// Trả về danh sách tất cả các mẫu theo đúng thứ tự thời gian từ cũ nhất đến mới nhất.
@@ -261,6 +380,21 @@ impl TelemetryHistory {
         result.extend_from_slice(s1);
         result.extend_from_slice(s2);
         result
+    }
+
+    /// Trả về danh sách các cặp `(TelemetrySample, TelemetrySnapshotMeta)` theo đúng thứ tự thời gian từ cũ nhất đến mới nhất.
+    pub fn iter_chronological_with_meta(&self) -> Vec<(TelemetrySample, TelemetrySnapshotMeta)> {
+        let (s1, s2) = self.ring_slices(&self.buffer);
+        let (m1, m2) = self.ring_slices(&self.meta);
+        let mut result = Vec::with_capacity(self.len);
+        result.extend(s1.iter().copied().zip(m1.iter().copied()));
+        result.extend(s2.iter().copied().zip(m2.iter().copied()));
+        result
+    }
+
+    /// Trả về ảnh chụp (snapshot) danh sách `(TelemetrySample, TelemetrySnapshotMeta)` theo đúng thứ tự thời gian.
+    pub fn snapshot_with_meta(&self) -> Vec<(TelemetrySample, TelemetrySnapshotMeta)> {
+        self.iter_chronological_with_meta()
     }
 
     /// Tính toán các chỉ số thống kê (Min, Max, Avg, Current) cho CPU và GPU trong bộ đệm.
@@ -648,5 +782,129 @@ mod tests {
         assert_eq!(history.len(), 0);
         assert!(history.is_empty());
         assert_eq!(history.stats(), None);
+        assert!(history.snapshot_with_meta().is_empty());
+    }
+
+    #[test]
+    fn test_snapshot_meta_layout_and_size() {
+        assert_eq!(std::mem::size_of::<TelemetrySnapshotMeta>(), 16);
+        assert_eq!(std::mem::size_of::<TelemetrySample>(), 24);
+        assert_eq!(
+            std::mem::size_of::<[TelemetrySample; HISTORY_CAPACITY]>(),
+            3600 * 24
+        );
+
+        let clamped = TelemetrySnapshotMeta::from_ids(
+            u64::MAX,
+            u32::MAX,
+            70_000,
+            FAN_PROFILE_TURBO_MAX,
+            true,
+            GOV_PHASE_CAPPED_COOLING,
+            100_000,
+            512,
+        );
+        assert_eq!(clamped.epoch_s, u32::MAX);
+        assert_eq!(clamped.cpu_fan_rpm, u16::MAX);
+        assert_eq!(clamped.gpu_fan_rpm, u16::MAX);
+        assert_eq!(clamped.gov_cap_mhz, u16::MAX);
+        assert_eq!(clamped.gov_epp, u8::MAX);
+        assert_eq!(clamped._reserved, 0);
+        assert!(clamped.is_gov_enabled());
+        assert_eq!(clamped.fan_profile_str(), "TurboMax");
+        assert_eq!(clamped.gov_phase_str(), "CappedCooling");
+
+        let normal = TelemetrySnapshotMeta::from_ids(
+            1_700_000_123,
+            3200,
+            3400,
+            FAN_PROFILE_ACTIVE_CURVE,
+            false,
+            GOV_PHASE_DISABLED,
+            4500,
+            40,
+        );
+        assert_eq!(normal.epoch_s, 1_700_000_123);
+        assert_eq!(normal.cpu_fan_rpm, 3200);
+        assert_eq!(normal.gpu_fan_rpm, 3400);
+        assert_eq!(normal.gov_cap_mhz, 4500);
+        assert_eq!(normal.gov_epp, 40);
+        assert!(!normal.is_gov_enabled());
+        assert_eq!(normal.fan_profile_str(), "ActiveCurve");
+        assert_eq!(normal.gov_phase_str(), "Disabled");
+
+        let silent_meta = TelemetrySnapshotMeta::from_ids(
+            100,
+            1500,
+            1600,
+            FAN_PROFILE_SILENT,
+            true,
+            GOV_PHASE_NORMAL_UNLOCKED,
+            5000,
+            25,
+        );
+        assert_eq!(silent_meta.fan_profile_str(), "Silent");
+        assert_eq!(silent_meta.gov_phase_str(), "NormalUnlocked");
+
+        let unknown_meta = TelemetrySnapshotMeta::from_ids(
+            0,
+            0,
+            0,
+            FAN_PROFILE_UNKNOWN,
+            false,
+            GOV_PHASE_NA,
+            0,
+            0,
+        );
+        assert_eq!(unknown_meta.fan_profile_str(), "HistorySnapshot");
+        assert_eq!(unknown_meta.gov_phase_str(), "N/A");
+    }
+
+    #[test]
+    fn test_history_push_with_meta_wraparound() {
+        let mut history = TelemetryHistory::new();
+        let total = HISTORY_CAPACITY + 50;
+
+        for i in 0..total {
+            let sample = TelemetrySample {
+                timestamp_secs: i as u64,
+                cpu_temp: ((i % 200) + 30) as u8,
+                gpu_temp: ((i % 150) + 35) as u8,
+                system_temp: ((i % 100) + 40) as u8,
+                cpu_fan_pct: 50,
+                gpu_fan_pct: 55,
+                cpu_power_dw: 400,
+                gpu_power_dw: 250,
+                cpu_mhz: 3800,
+                gpu_mhz: 2100,
+            };
+            let meta = TelemetrySnapshotMeta::from_ids(
+                1_700_000_000 + i as u64,
+                1500 + i as u32,
+                1600 + i as u32,
+                FAN_PROFILE_ACTIVE_CURVE,
+                true,
+                GOV_PHASE_NORMAL_UNLOCKED,
+                2000 + i as u32,
+                30,
+            );
+            history.push_with_meta(sample, meta);
+        }
+
+        assert_eq!(history.len(), HISTORY_CAPACITY);
+        let snap = history.snapshot_with_meta();
+        assert_eq!(snap.len(), HISTORY_CAPACITY);
+
+        for (offset, (sample, meta)) in snap.iter().enumerate() {
+            let expected_i = 50 + offset;
+            assert_eq!(sample.timestamp_secs, expected_i as u64);
+            assert_eq!(sample.cpu_temp, ((expected_i % 200) + 30) as u8);
+            assert_eq!(meta.epoch_s, (1_700_000_000 + expected_i) as u32);
+            assert_eq!(meta.cpu_fan_rpm, (1500 + expected_i) as u16);
+            assert_eq!(meta.gov_cap_mhz, (2000 + expected_i) as u16);
+            assert_eq!(meta.fan_profile_id, FAN_PROFILE_ACTIVE_CURVE);
+            assert_eq!(meta.gov_phase_id, GOV_PHASE_NORMAL_UNLOCKED);
+            assert!(meta.is_gov_enabled());
+        }
     }
 }
